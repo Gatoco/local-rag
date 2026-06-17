@@ -18,7 +18,7 @@ Uso:
 """
 
 import logging
-import os
+import threading
 import time
 from collections import defaultdict
 from typing import cast
@@ -31,9 +31,18 @@ from starlette.middleware.base import BaseHTTPMiddleware
 logger = logging.getLogger(__name__)
 
 
+class RateLimiterUnavailableError(Exception):
+    """Excepción cuando el rate limiter no puede operar (ej: Redis down)."""
+    pass
+
+
 class RedisRateLimiter:
     """
-    Rate limiter con backend Redis usando sliding window.
+    Rate limiter con Redis como backend.
+
+    Usa un sorted set de Redis para implementar ventana deslizante:
+    - Score: timestamp del request
+    - Member: identificador único del request
 
     Attributes:
         redis_url: URL de conexión a Redis
@@ -42,19 +51,21 @@ class RedisRateLimiter:
 
     Example:
         limiter = RedisRateLimiter(redis_url="redis://localhost:6379")
-        allowed, headers = limiter.is_allowed("192.168.1.1")
+        if not limiter.is_allowed("192.168.1.1"):
+            raise HTTPException(429, "Too many requests")
     """
 
     def __init__(
         self,
-        redis_url: str | None = None,
+        redis_url: str = "redis://localhost:6379",
         requests_per_minute: int = 60,
         requests_per_hour: int = 1000,
     ):
-        self.redis_url = redis_url or os.getenv("REDIS_URL", "redis://localhost:6379")
+        self.redis_url = redis_url
         self.requests_per_minute = requests_per_minute
         self.requests_per_hour = requests_per_hour
-        self._redis: redis.Redis = None
+        self._redis = None
+        self._redis_available = True
 
     def _get_redis(self) -> redis.Redis:
         """Lazy connection a Redis."""
@@ -72,8 +83,10 @@ class RedisRateLimiter:
             r = self._get_redis()
             cutoff = time.time() - window_seconds
             r.zremrangebyscore(self._make_key(key, str(window_seconds)), "-inf", cutoff)
+            self._redis_available = True
         except redis.ConnectionError:
-            logger.warning("Redis unavailable, rate limiting disabled")
+            self._redis_available = False
+            logger.warning("Redis unavailable during cleanup")
 
     def _get_request_count(self, key: str, window_seconds: int) -> int:
         """Obtiene número de requests en la ventana."""
@@ -82,9 +95,11 @@ class RedisRateLimiter:
             redis_key = self._make_key(key, str(window_seconds))
             cutoff = time.time() - window_seconds
             count = r.zcount(redis_key, cutoff, "+inf")
+            self._redis_available = True
             return cast(int, count)
-        except redis.ConnectionError:
-            return 0
+        except redis.ConnectionError as err:
+            self._redis_available = False
+            raise RateLimiterUnavailableError("Redis unavailable for rate limiting") from err
 
     def _record_request(self, key: str) -> None:
         """Registra un nuevo request."""
@@ -98,8 +113,10 @@ class RedisRateLimiter:
             r.zadd(hour_key, {str(now): now})
             r.expire(minute_key, 120)
             r.expire(hour_key, 3700)
-        except redis.ConnectionError:
-            pass
+            self._redis_available = True
+        except redis.ConnectionError as err:
+            self._redis_available = False
+            raise RateLimiterUnavailableError("Redis unavailable for rate limiting") from err
 
     def is_allowed(self, key: str, endpoint: str | None = None) -> tuple[bool, dict[str, str]]:
         """
@@ -111,35 +128,44 @@ class RedisRateLimiter:
 
         Returns:
             Tupla (allowed, headers)
+
+        Raises:
+            RateLimiterUnavailableError: Si Redis no está disponible (fail-closed)
         """
         key = f"{key}:{endpoint}" if endpoint else key
 
-        self._cleanup_old_requests(key, 60)
-        self._cleanup_old_requests(key, 3600)
+        try:
+            self._cleanup_old_requests(key, 60)
+            self._cleanup_old_requests(key, 3600)
 
-        count_minute = self._get_request_count(key, 60)
-        count_hour = self._get_request_count(key, 3600)
+            count_minute = self._get_request_count(key, 60)
+            count_hour = self._get_request_count(key, 3600)
 
-        allowed = count_minute < self.requests_per_minute and count_hour < self.requests_per_hour
+            allowed = count_minute < self.requests_per_minute and count_hour < self.requests_per_hour
 
-        reset_minute = int(time.time()) + 60
-        reset_hour = int(time.time()) + 3600
+            reset_minute = int(time.time()) + 60
+            reset_hour = int(time.time()) + 3600
 
-        headers = {
-            "X-RateLimit-Limit-Minute": str(self.requests_per_minute),
-            "X-RateLimit-Remaining-Minute": str(
-                max(0, self.requests_per_minute - count_minute - 1)
-            ),
-            "X-RateLimit-Reset-Minute": str(reset_minute),
-            "X-RateLimit-Limit-Hour": str(self.requests_per_hour),
-            "X-RateLimit-Remaining-Hour": str(max(0, self.requests_per_hour - count_hour - 1)),
-            "X-RateLimit-Reset-Hour": str(reset_hour),
-        }
+            headers = {
+                "X-RateLimit-Limit-Minute": str(self.requests_per_minute),
+                "X-RateLimit-Remaining-Minute": str(
+                    max(0, self.requests_per_minute - count_minute - 1)
+                ),
+                "X-RateLimit-Reset-Minute": str(reset_minute),
+                "X-RateLimit-Limit-Hour": str(self.requests_per_hour),
+                "X-RateLimit-Remaining-Hour": str(max(0, self.requests_per_hour - count_hour - 1)),
+                "X-RateLimit-Reset-Hour": str(reset_hour),
+            }
 
-        if allowed:
-            self._record_request(key)
+            if allowed:
+                self._record_request(key)
 
-        return allowed, headers
+            return allowed, headers
+        except RateLimiterUnavailableError:
+            raise
+        except Exception as e:
+            logger.error(f"Unexpected error in rate limiter: {e}")
+            raise RateLimiterUnavailableError(f"Rate limiter error: {e}") from e
 
 
 class RateLimiter:
@@ -173,9 +199,10 @@ class RateLimiter:
         # Limites por endpoint
         self._endpoint_limits: dict[str, int] = {}
 
-        # Contador para cleanup periodico de keys huérfanas
-        self._cleanup_counter = 0
-        self._cleanup_interval = 100  # Full cleanup cada N requests
+        # Cleanup time-based en vez de request-count-based
+        self._last_cleanup_time = time.time()
+        self._cleanup_interval_seconds = 300.0  # Full cleanup cada 5 min
+        self._cleanup_lock = threading.Lock()
 
     def set_endpoint_limit(self, endpoint: str, limit: int):
         """Establece límite específico para un endpoint."""
@@ -272,11 +299,13 @@ class RateLimiter:
         # Request permitido
         self._record_request(key)
 
-        # Cleanup periodico de keys huérfanas
-        self._cleanup_counter += 1
-        if self._cleanup_counter >= self._cleanup_interval:
-            self._cleanup_all_old_requests(3600)
-            self._cleanup_counter = 0
+        # Cleanup time-based (no basado en contador de requests)
+        now = time.time()
+        if now - self._last_cleanup_time > self._cleanup_interval_seconds:
+            with self._cleanup_lock:
+                if now - self._last_cleanup_time > self._cleanup_interval_seconds:
+                    self._cleanup_all_old_requests(3600)
+                    self._last_cleanup_time = now
 
         # Actualizar headers
         if not headers:
@@ -369,7 +398,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         endpoint = f"{request.method}:{request.url.path}"
 
         # Verificar rate limit
-        allowed, headers = self.limiter.is_allowed(key, endpoint)
+        try:
+            allowed, headers = self.limiter.is_allowed(key, endpoint)
+        except RateLimiterUnavailableError:
+            logger.error("Rate limiter unavailable, denying request (fail-closed)")
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={
+                    "detail": "Service temporarily unavailable",
+                    "error": "rate_limiter_unavailable",
+                },
+            )
 
         if not allowed:
             logger.warning(f"Rate limit excedido para {key} en {endpoint}")

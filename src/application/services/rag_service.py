@@ -4,7 +4,7 @@ RAGService - Servicio de orquestación del sistema RAG.
 Este servicio coordina los diferentes componentes (LLM, vector store, loader)
 para implementar el flujo completo de Retrieval-Augmented Generation.
 
-Características:
+Caracteristicas:
 - Validación de entrada con Pydantic
 - Logging estructurado de operaciones
 - Manejo robusto de errores
@@ -17,26 +17,17 @@ from typing import Any, cast
 
 from src.application.ports.rag_chain_port import RAGChainPort
 from src.application.ports.rag_port import RAGPort
+from src.domain.constants import DEFAULT_RAG_PROMPT
 from src.domain.models import Answer, Document, Query
 from src.domain.ports.document_loader_port import DocumentLoaderPort
 from src.domain.ports.document_store_port import DocumentStorePort
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_RAG_PROMPT = (
-    "Eres un asistente de IA que responde preguntas basándose en el contexto proporcionado.\n"
-    "\n"
-    "Contexto: {context}\n"
-    "\n"
-    "Pregunta: {input}\n"
-    "\n"
-    "Responde basándose únicamente en el contexto proporcionado. "
-    "Si la información no está en el contexto, indica que no tienes esa información."
-)
-
 
 class RAGServiceError(Exception):
-    """Excepción base para errores del servicio RAG."""
+    """Excepcion base para errores del servicio RAG."""
+
 
     pass
 
@@ -306,7 +297,7 @@ class RAGService(RAGPort):
                 input=question
             )
 
-            answer_text = cloud_llm.generate_response(prompt, max_tokens=max_tokens)
+            answer_text = cloud_llm.generate_response(prompt)
             model_name = getattr(cloud_llm, 'model', model or 'unknown')
             logger.info(
                 f"Consulta cloud completada con provider={provider}, model={model_name}"
@@ -320,6 +311,68 @@ class RAGService(RAGPort):
         except Exception as e:
             logger.error(f"Error con LLM cloud {provider}: {e}")
             raise RAGServiceQueryError(f"Cloud LLM error: {e}") from e
+
+    def ask_stream(
+        self,
+        question: str,
+        provider: str | None = None,
+    ):
+        """
+        Ejecuta el flujo RAG con streaming token-por-token.
+
+        Recupera documentos relevantes y emite tokens según los genera el LLM.
+
+        Args:
+            question: La pregunta del usuario
+            provider: Provider cloud (None = local chain)
+
+        Yields:
+            Tokens generados por el LLM
+
+        Raises:
+            RAGServiceQueryError: Si falla la consulta
+        """
+        try:
+            query = Query(text=question)
+        except ValueError as e:
+            raise ValueError(f"Consulta inválida: {e}") from e
+
+        logger.info(f"Streaming query: '{question[:100]}...'")
+
+        if provider:
+            from src.application.factories.llm_adapter_factory import (
+                LLMAdapterFactory,
+            )
+
+            try:
+                cloud_llm = LLMAdapterFactory.create_cloud_adapter(provider=provider)
+                retrieved = self.doc_store.search_similar(query.text, k=self.top_k)
+                context_parts = [
+                    doc.content if hasattr(doc, "content") else str(doc)
+                    for doc in retrieved
+                ]
+                prompt = DEFAULT_RAG_PROMPT.format(
+                    context="\n\n".join(context_parts),
+                    input=query.text,
+                )
+                for token in cloud_llm.generate_stream(
+                    prompt, max_tokens=None
+                ):
+                    yield token
+            except Exception as e:
+                logger.error(f"Cloud streaming error: {e}")
+                raise RAGServiceQueryError(f"Cloud stream error: {e}") from e
+        else:
+            try:
+                if hasattr(self.chain, "stream"):
+                    for token in self.chain.stream(query.text):
+                        yield token
+                else:
+                    result = self.chain.invoke(query.text)
+                    yield result.get("answer", "")
+            except Exception as e:
+                logger.error(f"Local streaming error: {e}")
+                raise RAGServiceQueryError(f"Local stream error: {e}") from e
 
     def _convert_context_to_documents(self, context: list[Any]) -> list[Document]:
         """

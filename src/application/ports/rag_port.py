@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from collections.abc import Generator
 from typing import Any
 
 
@@ -16,6 +17,13 @@ class RAGPort(ABC):
     @abstractmethod
     def ask(self, question: str) -> dict[str, Any]:
         """Pregunta al sistema basándose en los documentos indexados."""
+        pass
+
+    @abstractmethod
+    def ask_stream(
+        self, question: str, provider: str | None = None
+    ) -> Generator[str, None, None]:
+        """Pregunta al sistema con streaming token por token."""
         pass
 
     @abstractmethod

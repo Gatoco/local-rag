@@ -27,12 +27,13 @@ import chromadb
 import redis as redis_lib
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from src.application.services.rag_service import RAGService
 from src.infrastructure.adapters.cloud_llm_adapter import PROVIDER_CONFIG
 from src.infrastructure.security.auth import require_admin
 from src.infrastructure.entrypoints.api_schemas import (
+    APIException,
     DeleteDocumentRequest,
     DeleteResponse,
     HealthResponse,
@@ -148,7 +149,7 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
             if "unhealthy:" in chromadb_status and "unhealthy:" in redis_status:
                 overall_status = "unhealthy"
 
-            return HealthResponse(
+            response = HealthResponse(
                 status=overall_status,
                 version="1.0.0",
                 model=os.path.basename(model_info) if model_info else "unknown",
@@ -157,15 +158,24 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
                 chromadb_status=chromadb_status,
                 redis_status=redis_status,
             )
+            if overall_status == "unhealthy":
+                return JSONResponse(
+                    status_code=503,
+                    content=response.model_dump(),
+                )
+            return response
         except Exception as e:
             logger.error(f"Health check failed: {e}")
-            return HealthResponse(
-                status="unhealthy",
-                version="1.0.0",
-                model="unknown",
-                documents_count=0,
-                chromadb_status="unknown",
-                redis_status="unknown",
+            return JSONResponse(
+                status_code=503,
+                content=HealthResponse(
+                    status="unhealthy",
+                    version="1.0.0",
+                    model="unknown",
+                    documents_count=0,
+                    chromadb_status="unknown",
+                    redis_status="unknown",
+                ).model_dump(),
             )
 
     @router.get("/metrics", response_model=MetricsResponse, tags=["Health"])
@@ -272,7 +282,7 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
             if request.top_k and request.top_k != rag_service.top_k:
                 rag_service.update_top_k(request.top_k)
 
-            result = rag_service.ask(
+            result = await rag_service.ask(
                 question=request.question,
                 provider=request.provider,
                 model=request.model,
@@ -322,7 +332,11 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
 
         except Exception as e:
             logger.error(f"Query failed: {e}", exc_info=True)
-            raise HTTPException(status_code=500, detail=f"Error executing query: {str(e)}") from e
+            raise APIException(
+                error="query_error",
+                message="Error executing query",
+                detail=str(e),
+            ) from e
 
     @router.post("/query/stream", tags=["Query"])
     async def query_stream(request: QueryRequest):
@@ -345,16 +359,12 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
         logger.info(f"Stream query received: {request.question[:100]}...")
 
         try:
-            result = rag_service.ask(
-                question=request.question,
-                provider=request.provider,
-                model=request.model,
-                api_key=request.api_key,
-            )
-
-            answer = result.get("answer", "")
             return StreamingResponse(
-                _stream_answer(answer),
+                stream_generator(
+                    rag_service=rag_service,
+                    question=request.question,
+                    provider=request.provider,
+                ),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -364,10 +374,14 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
 
         except Exception as e:
             logger.error(f"Stream query failed: {e}", exc_info=True)
-            raise HTTPException(status_code=500, detail=f"Error in stream query: {str(e)}") from e
+            raise APIException(
+                error="stream_error",
+                message="Error in stream query",
+                detail=str(e),
+            ) from e
 
     async def _stream_answer(answer: str) -> AsyncGenerator[str, None]:
-        """Stream an answer token by token."""
+        """Stream a fully-generated answer token-by-token (fallback for non-streaming LLMs)."""
         import json
         words = answer.split()
         for i, word in enumerate(words):
@@ -377,19 +391,27 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
                 yield f"data: {json.dumps({'token': word})}\n\n"
         yield "data: [DONE]\n\n"
 
-    async def stream_generator(llm, question: str, max_tokens: int) -> AsyncGenerator[str, None]:
+    async def stream_generator(
+        rag_service, question: str, provider: str | None = None
+    ) -> AsyncGenerator[str, None]:
         """
-        Generador para streaming de tokens.
+        Generador para streaming de tokens via RAGService.ask_stream().
+
+        Real streaming: cada token se emite según lo genera el LLM,
+        no espera la respuesta completa.
 
         Yields:
             Tokens en formato Server-Sent Events (SSE)
         """
+        import json
+
         try:
-            for token in llm.generate_stream(question, max_tokens=max_tokens):
-                yield f"data: {token}\n\n"
+            for token in rag_service.ask_stream(question, provider=provider):
+                yield f"data: {json.dumps({'token': token})}\n\n"
+            yield "data: [DONE]\n\n"
         except Exception as e:
             logger.error(f"Stream error: {e}")
-            yield 'data: {"error": "Stream interrupted"}\n\n'
+            yield f'data: {json.dumps({"error": "Stream interrupted", "detail": str(e)})}\n\n'
 
     # ═══════════════════════════════════════════════════════════════════════════
     # INGESTION ENDPOINTS
@@ -443,10 +465,19 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
             raise
         except FileNotFoundError as e:
             logger.error(f"File not found: {e}")
-            raise HTTPException(status_code=404, detail=str(e)) from e
+            raise APIException(
+                error="not_found",
+                message="File not found",
+                detail=str(e),
+                status_code=404,
+            ) from e
         except Exception as e:
             logger.error(f"Ingest file failed: {e}", exc_info=True)
-            raise HTTPException(status_code=500, detail=f"Error ingesting file: {str(e)}") from e
+            raise APIException(
+                error="ingest_error",
+                message="Error ingesting file",
+                detail=str(e),
+            ) from e
 
     @router.post("/ingest/directory", response_model=IngestResponse, tags=["Ingestion"])
     async def ingest_directory(
@@ -497,11 +528,18 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
             raise
         except FileNotFoundError as e:
             logger.error(f"Directory not found: {e}")
-            raise HTTPException(status_code=404, detail=str(e)) from e
+            raise APIException(
+                error="not_found",
+                message="Directory not found",
+                detail=str(e),
+                status_code=404,
+            ) from e
         except Exception as e:
             logger.error(f"Ingest directory failed: {e}", exc_info=True)
-            raise HTTPException(
-                status_code=500, detail=f"Error ingesting directory: {str(e)}"
+            raise APIException(
+                error="ingest_error",
+                message="Error ingesting directory",
+                detail=str(e),
             ) from e
 
     # ═══════════════════════════════════════════════════════════════════════════
@@ -543,44 +581,52 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
             )
         except Exception as e:
             logger.error(f"List documents failed: {e}")
-            raise HTTPException(
-                status_code=500, detail=f"Error listing documents: {str(e)}"
+            raise APIException(
+                error="list_error",
+                message="Error listing documents",
+                detail=str(e),
             ) from e
 
-    @router.delete("/documents", response_model=DeleteResponse, tags=["Documents"])
+    @router.delete("/documents/{document_id}", response_model=DeleteResponse, tags=["Documents"])
     async def delete_document(
-        request: DeleteDocumentRequest,
+        document_id: str,
         current_user=Depends(require_admin),
     ):
         """
         Elimina un documento del índice.
 
         Args:
-            request: DeleteDocumentRequest con el ID del documento
+            document_id: ID del documento a eliminar (path param)
 
         Returns:
             DeleteResponse con el resultado
 
         Raises:
-            HTTPException: Si falla la eliminación
+            HTTPException: Si falla la eliminación (404 si no existe)
 
         Example:
-            DELETE /api/v1/documents
-            {
-                "document_id": "chunk_001"
-            }
+            DELETE /api/v1/documents/chunk_001
         """
         try:
-            rag_service.delete_document(request.document_id)
+            deleted = rag_service.delete_document(document_id)
+            if not deleted:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Documento no encontrado: {document_id}",
+                )
             return DeleteResponse(
                 status="success",
                 message="Documento eliminado correctamente",
-                document_id=request.document_id,
+                document_id=document_id,
             )
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error(f"Delete document failed: {e}")
-            raise HTTPException(
-                status_code=500, detail=f"Error deleting document: {str(e)}"
+            raise APIException(
+                error="delete_error",
+                message="Error deleting document",
+                detail=str(e),
             ) from e
 
     @router.get("/llm/providers", tags=["LLM"])

@@ -23,6 +23,7 @@ Uso:
 
 import hashlib
 import logging
+import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -94,8 +95,33 @@ class SemanticCache:
         self._cache: OrderedDict[str, CacheEntry] = OrderedDict()
         self.hits = 0
         self.misses = 0
+        self._lock = threading.RLock()
+        self._stop_cleanup = False
+
+        self._cleanup_thread = threading.Thread(
+            target=self._periodic_cleanup,
+            daemon=True,
+            name="SemanticCacheCleanup",
+        )
+        self._cleanup_thread.start()
 
         logger.info(f"SemanticCache inicializado: ttl={ttl_seconds}s, max_size={max_size}")
+
+    def _periodic_cleanup(self) -> None:
+        """Background thread that periodically removes expired entries."""
+        cleanup_interval = max(60, self.ttl_seconds // 10)
+        while not self._stop_cleanup:
+            try:
+                time.sleep(cleanup_interval)
+                removed = self.cleanup_expired()
+                if removed > 0:
+                    logger.debug(f"Cache cleanup removed {removed} expired entries")
+            except Exception as e:
+                logger.error(f"Cache cleanup error: {e}")
+
+    def stop(self) -> None:
+        """Stop the background cleanup thread."""
+        self._stop_cleanup = True
 
     def _hash_query(self, query: str) -> str:
         """
@@ -123,28 +149,27 @@ class SemanticCache:
         """
         query_hash = self._hash_query(query)
 
-        if query_hash not in self._cache:
-            self.misses += 1
-            logger.debug(f"Cache miss: {query[:50]}...")
-            return None
+        with self._lock:
+            if query_hash not in self._cache:
+                self.misses += 1
+                logger.debug(f"Cache miss: {query[:50]}...")
+                return None
 
-        entry = self._cache[query_hash]
+            entry = self._cache[query_hash]
 
-        # Verificar expiración
-        if entry.is_expired(self.ttl_seconds):
-            self._remove(query_hash)
-            self.misses += 1
-            logger.debug(f"Cache expired: {query[:50]}...")
-            return None
+            if entry.is_expired(self.ttl_seconds):
+                self._remove(query_hash)
+                self.misses += 1
+                logger.debug(f"Cache expired: {query[:50]}...")
+                return None
 
-        # Actualizar acceso (LRU)
-        entry.touch()
-        self._cache.move_to_end(query_hash)
+            entry.touch()
+            self._cache.move_to_end(query_hash)
 
-        self.hits += 1
-        logger.debug(f"Cache hit: {query[:50]}... (access_count={entry.access_count})")
+            self.hits += 1
+            logger.debug(f"Cache hit: {query[:50]}... (access_count={entry.access_count})")
 
-        return cast(dict[str, Any] | None, entry.value)
+            return cast(dict[str, Any] | None, entry.value)
 
     def set(self, query: str, value: dict[str, Any]) -> None:
         """
@@ -156,20 +181,18 @@ class SemanticCache:
         """
         query_hash = self._hash_query(query)
 
-        # Si ya existe, actualizar
-        if query_hash in self._cache:
+        with self._lock:
+            if query_hash in self._cache:
+                self._cache[query_hash] = CacheEntry(value=value)
+                self._cache.move_to_end(query_hash)
+                logger.debug(f"Cache updated: {query[:50]}...")
+                return
+
+            if len(self._cache) >= self.max_size:
+                self._remove_oldest()
+
             self._cache[query_hash] = CacheEntry(value=value)
-            self._cache.move_to_end(query_hash)
-            logger.debug(f"Cache updated: {query[:50]}...")
-            return
-
-        # Eviction si está lleno (LRU)
-        if len(self._cache) >= self.max_size:
-            self._remove_oldest()
-
-        # Insertar nueva entrada
-        self._cache[query_hash] = CacheEntry(value=value)
-        logger.debug(f"Cache set: {query[:50]}...")
+            logger.debug(f"Cache set: {query[:50]}...")
 
     def _remove(self, query_hash: str) -> None:
         """Elimina una entrada de caché."""
@@ -185,9 +208,10 @@ class SemanticCache:
 
     def clear(self) -> None:
         """Limpia toda la caché."""
-        self._cache.clear()
-        self.hits = 0
-        self.misses = 0
+        with self._lock:
+            self._cache.clear()
+            self.hits = 0
+            self.misses = 0
         logger.info("Cache cleared")
 
     def invalidate(self, query: str) -> bool:
@@ -201,11 +225,12 @@ class SemanticCache:
             True si se eliminó, False si no existía
         """
         query_hash = self._hash_query(query)
-        if query_hash in self._cache:
-            self._remove(query_hash)
-            logger.debug(f"Cache invalidated: {query[:50]}...")
-            return True
-        return False
+        with self._lock:
+            if query_hash in self._cache:
+                self._remove(query_hash)
+                logger.debug(f"Cache invalidated: {query[:50]}...")
+                return True
+            return False
 
     @property
     def size(self) -> int:
@@ -244,17 +269,18 @@ class SemanticCache:
         Returns:
             Número de entradas eliminadas
         """
-        expired_hashes = [
-            hash for hash, entry in self._cache.items() if entry.is_expired(self.ttl_seconds)
-        ]
+        with self._lock:
+            expired_hashes = [
+                hash for hash, entry in self._cache.items() if entry.is_expired(self.ttl_seconds)
+            ]
 
-        for hash in expired_hashes:
-            self._remove(hash)
+            for hash in expired_hashes:
+                self._remove(hash)
 
-        if expired_hashes:
-            logger.info(f"Cleaned up {len(expired_hashes)} expired entries")
+            if expired_hashes:
+                logger.info(f"Cleaned up {len(expired_hashes)} expired entries")
 
-        return len(expired_hashes)
+            return len(expired_hashes)
 
 
 

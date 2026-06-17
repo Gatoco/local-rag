@@ -17,18 +17,21 @@ Uso:
 
 import logging
 import os
+import threading
 import time
 from collections.abc import AsyncGenerator
 from datetime import datetime
+from pathlib import Path
 
 import chromadb
 import redis as redis_lib
-from fastapi import APIRouter, FastAPI, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
 from src.application.services.rag_service import RAGService
 from src.infrastructure.adapters.cloud_llm_adapter import PROVIDER_CONFIG
+from src.infrastructure.security.auth import require_admin
 from src.infrastructure.entrypoints.api_schemas import (
     DeleteDocumentRequest,
     DeleteResponse,
@@ -44,9 +47,6 @@ from src.infrastructure.entrypoints.api_schemas import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Variables globales para métricas (thread-safe)
-import threading
 
 START_TIME = datetime.now()
 QUERY_COUNT = 0
@@ -70,17 +70,20 @@ def _get_cache() -> "SemanticCache":
     return _semantic_cache
 
 
-def create_router(rag_service: RAGService) -> APIRouter:
+def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
     """
     Crea el router FastAPI con todos los endpoints.
 
     Args:
         rag_service: Instancia del servicio RAG
+        auth_dependency: Dependency for authentication (e.g., get_current_user).
+                         If None, no auth is applied.
 
     Returns:
         Router FastAPI configurado
     """
-    router = APIRouter()
+    deps = [Depends(auth_dependency)] if auth_dependency else []
+    router = APIRouter(dependencies=deps)
 
     # ═══════════════════════════════════════════════════════════════════════════
     # HEALTH & METRICS
@@ -266,11 +269,15 @@ def create_router(rag_service: RAGService) -> APIRouter:
                     model="cached",
                 )
 
+            if request.top_k and request.top_k != rag_service.top_k:
+                rag_service.update_top_k(request.top_k)
+
             result = rag_service.ask(
                 question=request.question,
                 provider=request.provider,
                 model=request.model,
                 api_key=request.api_key,
+                max_tokens=request.max_tokens,
             )
 
             cache.set(request.question, result)
@@ -338,26 +345,37 @@ def create_router(rag_service: RAGService) -> APIRouter:
         logger.info(f"Stream query received: {request.question[:100]}...")
 
         try:
-            # Obtener adapter y usar streaming nativo
-            if hasattr(rag_service.chain, "llm") and hasattr(
-                rag_service.chain.llm, "generate_stream"
-            ):
-                return StreamingResponse(
-                    stream_generator(rag_service.chain.llm, request.question, request.max_tokens),
-                    media_type="text/event-stream",
-                    headers={
-                        "Cache-Control": "no-cache",
-                        "X-Accel-Buffering": "no",
-                    },
-                )
-            else:
-                # Fallback: consulta normal
-                result = await query(request)
-                return StreamingResponse(iter([result.answer]), media_type="text/plain")
+            result = rag_service.ask(
+                question=request.question,
+                provider=request.provider,
+                model=request.model,
+                api_key=request.api_key,
+            )
+
+            answer = result.get("answer", "")
+            return StreamingResponse(
+                _stream_answer(answer),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                },
+            )
 
         except Exception as e:
             logger.error(f"Stream query failed: {e}", exc_info=True)
             raise HTTPException(status_code=500, detail=f"Error in stream query: {str(e)}") from e
+
+    async def _stream_answer(answer: str) -> AsyncGenerator[str, None]:
+        """Stream an answer token by token."""
+        import json
+        words = answer.split()
+        for i, word in enumerate(words):
+            if i < len(words) - 1:
+                yield f"data: {json.dumps({'token': word + ' '})}\n\n"
+            else:
+                yield f"data: {json.dumps({'token': word})}\n\n"
+        yield "data: [DONE]\n\n"
 
     async def stream_generator(llm, question: str, max_tokens: int) -> AsyncGenerator[str, None]:
         """
@@ -371,14 +389,17 @@ def create_router(rag_service: RAGService) -> APIRouter:
                 yield f"data: {token}\n\n"
         except Exception as e:
             logger.error(f"Stream error: {e}")
-            yield f"data: [ERROR] {str(e)}\n\n"
+            yield 'data: {"error": "Stream interrupted"}\n\n'
 
     # ═══════════════════════════════════════════════════════════════════════════
     # INGESTION ENDPOINTS
     # ═══════════════════════════════════════════════════════════════════════════
 
     @router.post("/ingest/file", response_model=IngestResponse, tags=["Ingestion"])
-    async def ingest_file(request: IngestFileRequest):
+    async def ingest_file(
+        request: IngestFileRequest,
+        current_user=Depends(require_admin),
+    ):
         """
         Ingiere un archivo individual al índice vectorial.
 
@@ -400,21 +421,21 @@ def create_router(rag_service: RAGService) -> APIRouter:
         logger.info(f"Ingest file request: {request.file_path}")
 
         try:
-            # Validar que el archivo existe
-            if not os.path.isfile(request.file_path):
+            request_path = Path(request.file_path).resolve()
+            if not request_path.is_file():
                 raise HTTPException(
-                    status_code=404, detail=f"Archivo no encontrado: {request.file_path}"
+                    status_code=404, detail="Archivo no encontrado"
                 )
 
             # Ejecutar ingestión
-            chunks_count = rag_service.ingest_document(request.file_path)
+            chunks_count = rag_service.ingest_document(str(request_path))
 
             logger.info(f"File ingested successfully: {request.file_path}")
 
             return IngestResponse(
                 status="success",
                 message="Documento ingerido correctamente",
-                file_path=request.file_path,
+                file_path=str(request_path),
                 chunks_count=chunks_count,
             )
 
@@ -428,7 +449,10 @@ def create_router(rag_service: RAGService) -> APIRouter:
             raise HTTPException(status_code=500, detail=f"Error ingesting file: {str(e)}") from e
 
     @router.post("/ingest/directory", response_model=IngestResponse, tags=["Ingestion"])
-    async def ingest_directory(request: IngestDirectoryRequest):
+    async def ingest_directory(
+        request: IngestDirectoryRequest,
+        current_user=Depends(require_admin),
+    ):
         """
         Ingiere todos los documentos de un directorio.
 
@@ -451,14 +475,14 @@ def create_router(rag_service: RAGService) -> APIRouter:
         logger.info(f"Ingest directory request: {request.dir_path}")
 
         try:
-            # Validar que el directorio existe
-            if not os.path.isdir(request.dir_path):
+            request_path = Path(request.dir_path).resolve()
+            if not request_path.is_dir():
                 raise HTTPException(
-                    status_code=404, detail=f"Directorio no encontrado: {request.dir_path}"
+                    status_code=404, detail="Directorio no encontrado"
                 )
 
             # Ejecutar ingestión
-            chunks_count = rag_service.ingest_directory(request.dir_path)
+            chunks_count = rag_service.ingest_directory(str(request_path))
 
             logger.info(f"Directory ingested successfully: {request.dir_path}")
 
@@ -524,7 +548,10 @@ def create_router(rag_service: RAGService) -> APIRouter:
             ) from e
 
     @router.delete("/documents", response_model=DeleteResponse, tags=["Documents"])
-    async def delete_document(request: DeleteDocumentRequest):
+    async def delete_document(
+        request: DeleteDocumentRequest,
+        current_user=Depends(require_admin),
+    ):
         """
         Elimina un documento del índice.
 
@@ -683,7 +710,7 @@ def create_app(rag_service: RAGService, enable_auth: bool = True) -> "FastAPI":
         )
 
         # Incluir router de autenticación
-        from src.infrastructure.security.auth import auth_router
+        from src.infrastructure.security.auth import auth_router, get_current_user
 
         app.include_router(auth_router, prefix="/api/v1", tags=["Auth"])
 
@@ -714,7 +741,8 @@ def create_app(rag_service: RAGService, enable_auth: bool = True) -> "FastAPI":
         )
 
     # Incluir router
-    router = create_router(rag_service)
+    auth_dep = get_current_user if enable_auth else None
+    router = create_router(rag_service, auth_dependency=auth_dep)
     app.include_router(router, prefix="/api/v1")
 
     # Root endpoint

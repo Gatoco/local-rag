@@ -195,6 +195,7 @@ class RAGService(RAGPort):
         provider: str | None = None,
         model: str | None = None,
         api_key: str | None = None,
+        max_tokens: int | None = None,
     ) -> dict[str, Any]:
         """
         Ejecuta el flujo RAG: Búsqueda Semántica → Generación Aumentada.
@@ -305,7 +306,7 @@ class RAGService(RAGPort):
                 input=question
             )
 
-            answer_text = cloud_llm.generate_response(prompt)
+            answer_text = cloud_llm.generate_response(prompt, max_tokens=max_tokens)
             model_name = getattr(cloud_llm, 'model', model or 'unknown')
             logger.info(
                 f"Consulta cloud completada con provider={provider}, model={model_name}"

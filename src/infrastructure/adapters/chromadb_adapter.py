@@ -109,7 +109,7 @@ class ChromaDBAdapter(DocumentStorePort):
                 return [], total
 
             results = self._vector_store._collection.get(
-                skip=offset,
+                offset=offset,
                 limit=limit,
                 include=["metadatas"],
             )
@@ -136,6 +136,9 @@ class ChromaDBAdapter(DocumentStorePort):
             True si se eliminó, False si no existe
         """
         try:
+            existing = self._vector_store._collection.get(ids=[document_id], limit=1)
+            if not existing or not existing.get("ids"):
+                return False
             self._vector_store._collection.delete(ids=[document_id])
             return True
         except Exception as e:
@@ -176,3 +179,7 @@ class ChromaDBAdapter(DocumentStorePort):
             return cast(dict[str, Any], results)
         except Exception as e:
             raise ChromaDBError(f"Error querying with embeddings: {e}") from e
+
+    def close(self) -> None:
+        """Libera recursos de ChromaDB. El cliente PersistentClient no requiere close explícito."""
+        pass

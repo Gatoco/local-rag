@@ -364,6 +364,7 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
                     rag_service=rag_service,
                     question=request.question,
                     provider=request.provider,
+                    max_tokens=request.max_tokens,
                 ),
                 media_type="text/event-stream",
                 headers={
@@ -392,7 +393,7 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
         yield "data: [DONE]\n\n"
 
     async def stream_generator(
-        rag_service, question: str, provider: str | None = None
+        rag_service, question: str, provider: str | None = None, max_tokens: int | None = None
     ) -> AsyncGenerator[str, None]:
         """
         Generador para streaming de tokens via RAGService.ask_stream().
@@ -406,7 +407,7 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
         import json
 
         try:
-            for token in rag_service.ask_stream(question, provider=provider):
+            for token in rag_service.ask_stream(question, provider=provider, max_tokens=max_tokens):
                 yield f"data: {json.dumps({'token': token})}\n\n"
             yield "data: [DONE]\n\n"
         except Exception as e:
@@ -673,8 +674,9 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
 
         local_info = {"name": "llama.cpp"}
         try:
-            if hasattr(rag_service.llm, "model_path"):
-                local_info["model"] = os.path.basename(rag_service.llm.model_path)
+            chain_llm = getattr(rag_service.chain, "llm", None)
+            if chain_llm and hasattr(chain_llm, "model_path"):
+                local_info["model"] = os.path.basename(chain_llm.model_path)
         except Exception:
             pass
 

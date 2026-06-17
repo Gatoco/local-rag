@@ -316,6 +316,7 @@ class RAGService(RAGPort):
         self,
         question: str,
         provider: str | None = None,
+        max_tokens: int | None = None,
     ):
         """
         Ejecuta el flujo RAG con streaming token-por-token.
@@ -325,6 +326,7 @@ class RAGService(RAGPort):
         Args:
             question: La pregunta del usuario
             provider: Provider cloud (None = local chain)
+            max_tokens: Límite de tokens en la respuesta (solo cloud)
 
         Yields:
             Tokens generados por el LLM
@@ -356,7 +358,7 @@ class RAGService(RAGPort):
                     input=query.text,
                 )
                 for token in cloud_llm.generate_stream(
-                    prompt, max_tokens=None
+                    prompt, max_tokens=max_tokens
                 ):
                     yield token
             except Exception as e:

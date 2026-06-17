@@ -21,7 +21,7 @@ class RAGPort(ABC):
 
     @abstractmethod
     def ask_stream(
-        self, question: str, provider: str | None = None
+        self, question: str, provider: str | None = None, max_tokens: int | None = None
     ) -> Generator[str, None, None]:
         """Pregunta al sistema con streaming token por token."""
         pass

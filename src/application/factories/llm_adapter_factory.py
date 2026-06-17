@@ -33,9 +33,9 @@ class LLMAdapterFactory:
         Crea un adapter de LLM cloud segun el provider.
 
         Args:
-            provider: Nombre del provider (openai, anthropic, google, groq, minimax, deepseek)
+            provider: Nombre del provider (openai, anthropic, google, groq, minimax, deepseek, lmstudio)
             model: Modelo especifico (None = default del provider)
-            api_key: API key (None = lee de entorno)
+            api_key: API key (None = .env, no usado para lmstudio)
 
         Returns:
             Instancia de LLMPort para el provider solicitado
@@ -44,6 +44,12 @@ class LLMAdapterFactory:
             ValueError: Si el provider no es soportado
         """
         from src.infrastructure.adapters.cloud_llm_adapter import CloudLLMAdapter
+        from src.infrastructure.adapters.lmstudio_llm_adapter import LMStudioLLMAdapter
+
+        if provider == "lmstudio":
+            adapter = LMStudioLLMAdapter(model=model)
+            logger.debug(f"Created LMStudioLLMAdapter for model={model}")
+            return adapter
 
         try:
             adapter = CloudLLMAdapter(provider=provider, model=model, api_key=api_key)

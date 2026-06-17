@@ -138,8 +138,8 @@ class LMStudioLLMAdapter(LLMPort):
         return None
 
     def get_model(self) -> Any:
-        """Retorna el adapter mismo."""
-        return self
+        """LM Studio adapters don't expose a LangChain model instance."""
+        return None
 
     def get_model_info(self) -> dict[str, Any]:
         """Información del modelo."""
@@ -154,6 +154,11 @@ class LMStudioLLMAdapter(LLMPort):
     def get_available_providers() -> list[str]:
         """Lista de providers disponibles (solo lmstudio)."""
         return ["lmstudio"]
+
+    def close(self) -> None:
+        """Cierra el cliente HTTP y libera recursos."""
+        if self._client:
+            self._client.close()
 
     @staticmethod
     def get_provider_models(provider: str) -> list[str]:

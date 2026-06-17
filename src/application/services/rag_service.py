@@ -268,7 +268,13 @@ class RAGService(RAGPort):
         api_key: str | None = None,
     ) -> dict[str, Any]:
         """
-        Ejecuta consulta RAG con LLM cloud.
+        Ejecuta consulta RAG con LLM cloud (no-LangChain).
+
+        Cloud LLMs (LM Studio, OpenAI, Anthropic, etc.) usan HTTP API directa,
+        no son compatibles con LangChainRAGAdapter. Esta implementación:
+        1. Recupera documentos de ChromaDB
+        2. Construye el prompt manualmente
+        3. Llama generate_response() del adapter
 
         Args:
             question: La pregunta
@@ -277,7 +283,7 @@ class RAGService(RAGPort):
             api_key: API key (None = .env)
 
         Returns:
-            Resultado de la cadena RAG
+            Dict con 'answer' y 'context'
         """
         from src.application.factories.llm_adapter_factory import LLMAdapterFactory
 
@@ -286,21 +292,29 @@ class RAGService(RAGPort):
                 provider=provider, model=model, api_key=api_key
             )
 
-            cloud_chain = LLMAdapterFactory.create_rag_chain(
-                llm_adapter=cloud_llm,
-                doc_store=self.doc_store,
-                prompt_template=self.chain.prompt_template
-                if hasattr(self.chain, "prompt_template")
-                else DEFAULT_RAG_PROMPT,
-                top_k=self.top_k,
+            retrieved = self.doc_store.search_similar(question, k=self.top_k)
+
+            context_parts = []
+            for doc in retrieved:
+                content = doc.content if hasattr(doc, 'content') else str(doc)
+                context_parts.append(content)
+            context_text = "\n\n".join(context_parts)
+
+            prompt = DEFAULT_RAG_PROMPT.format(
+                context=context_text,
+                input=question
             )
 
-            result = cloud_chain.invoke(question)
+            answer_text = cloud_llm.generate_response(prompt)
             model_name = getattr(cloud_llm, 'model', model or 'unknown')
             logger.info(
                 f"Consulta cloud completada con provider={provider}, model={model_name}"
             )
-            return result
+
+            return {
+                "answer": answer_text,
+                "context": retrieved,
+            }
 
         except Exception as e:
             logger.error(f"Error con LLM cloud {provider}: {e}")

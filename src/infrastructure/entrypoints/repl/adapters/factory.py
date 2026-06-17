@@ -38,9 +38,29 @@ def get_llm_adapter(
 
 
 def _get_local_adapter() -> "LLMPort":
-    """Get local llama.cpp adapter."""
+    """Get local adapter - tries LM Studio first, then llama.cpp."""
     import os
     from pathlib import Path
+
+    from dotenv import load_dotenv
+
+    env_path = Path(__file__).parent.parent.parent.parent.parent / ".env"
+    if env_path.exists():
+        load_dotenv(env_path)
+
+    lm_studio_url = os.environ.get("LM_STUDIO_URL", "http://localhost:1234")
+
+    try:
+        import httpx
+
+        with httpx.Client(base_url=lm_studio_url, timeout=2.0) as client:
+            response = client.get("/api/v1/models")
+            response.raise_for_status()
+        from src.infrastructure.adapters.lmstudio_llm_adapter import LMStudioLLMAdapter
+        adapter = LMStudioLLMAdapter(base_url=lm_studio_url)
+        return adapter
+    except Exception:
+        pass
 
     from src.infrastructure.adapters.llama_cpp_llm_adapter import LlamaCppLLMAdapter
 
@@ -52,7 +72,8 @@ def _get_local_adapter() -> "LLMPort":
     if not Path(model_path).exists():
         raise RuntimeError(
             f"Local model not found: {model_path}\n"
-            f"Set LLAMA_CPP_MODEL_PATH in .env or download a GGUF model"
+            f"Set LLAMA_CPP_MODEL_PATH in .env or download a GGUF model.\n"
+            f"Or make sure LM Studio is running at {lm_studio_url}"
         )
 
     adapter = LlamaCppLLMAdapter(
@@ -77,7 +98,6 @@ def _get_cloud_adapter(
 
     from dotenv import load_dotenv
 
-    # Load .env if not already loaded
     env_path = Path(__file__).parent.parent.parent.parent.parent / ".env"
     if env_path.exists():
         load_dotenv(env_path)
@@ -125,7 +145,6 @@ def get_default_local_model() -> str | None:
         if Path(model_path).exists():
             return model_path
 
-    # Try default location
     default_path = Path(__file__).parent.parent.parent.parent.parent / "models"
     gguf_files = list(default_path.glob("*.gguf"))
 

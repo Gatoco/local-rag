@@ -88,7 +88,7 @@ class ChatScreen(Screen):
         self._show_startup_info()
 
     def _show_startup_info(self) -> None:
-        """Show startup info about configured LLM options."""
+        """Show startup info immediately - LM Studio check happens in background."""
         msg_list = self.query_one(MessageList)
 
         import os
@@ -102,17 +102,9 @@ class ChatScreen(Screen):
 
         lines = ["[bold cyan]LOCAL-RAG TUI[/bold cyan] - Bienvenido!", ""]
 
-        lm_studio_url = os.getenv("LM_STUDIO_URL", "http://localhost:1234")
-        try:
-            import httpx
-            response = httpx.get(f"{lm_studio_url}/v1/models", timeout=2)
-            if response.status_code == 200:
-                lines.append("[green]LM Studio:[/green] Detectado y corriendo")
-                lines.append(f"  URL: {lm_studio_url}")
-            else:
-                lines.append("[yellow]LM Studio:[/yellow] No disponible")
-        except Exception:
-            lines.append("[yellow]LM Studio:[/yellow] No corriendo (usa /mode local para conectar)")
+        lines.append("[dim]⏳ Cargando modelo de embeddings en background...[/dim]")
+        lines.append("    [dim](puedes escribir mientras carga)[/dim]")
+        lines.append("")
 
         minimax_key = os.getenv("MINIMAX_API_KEY")
         groq_key = os.getenv("GROQ_API_KEY")
@@ -129,16 +121,56 @@ class ChatScreen(Screen):
             lines.append(f"[green]API Keys:[/green] {', '.join(providers_with_key)}")
         else:
             lines.append("[yellow]API Keys:[/yellow] No configuradas")
-            lines.append("  Edita .env o usa /apikey <key>")
+            lines.append("  Edita .env o usa Ctrl+P → API Key")
 
         lines.append("")
-        lines.append("Comandos:")
-        lines.append("  /mode local|cloud  - Cambiar modo")
-        lines.append("  /provider <name>  - Seleccionar provider cloud")
-        lines.append("  /apikey <key>    - Guardar API key para esta sesion")
-        lines.append("  /help            - Ver todos los comandos")
+        lines.append("[bold cyan]Atajos:[/bold cyan]")
+        lines.append("  Ctrl+P     - Menu de comandos")
+        lines.append("  Ctrl+L     - Limpiar chat")
+        lines.append("  Ctrl+Q     - Salir")
+        lines.append("  ESC        - 1ra: interrumpir / 2da: salir")
+        lines.append("  ↑↓         - Historial de mensajes")
 
         msg_list.add_system_message("\n".join(lines))
+
+        self.run_worker(self._check_lm_studio_background, exclusive=True, thread=True)
+        msg_list.add_system_message("\n".join(lines))
+
+        self.run_worker(self._check_lm_studio_background, exclusive=True, thread=True)
+
+    def _check_lm_studio_background(self) -> None:
+        """Check LM Studio availability in background thread."""
+        import os
+        from pathlib import Path
+
+        from dotenv import load_dotenv
+
+        env_path = Path(__file__).parent.parent.parent.parent.parent / ".env"
+        if env_path.exists():
+            load_dotenv(env_path)
+
+        lm_studio_url = os.getenv("LM_STUDIO_URL", "http://localhost:1234")
+        try:
+            import httpx
+            response = httpx.get(f"{lm_studio_url}/v1/models", timeout=2)
+            available = response.status_code == 200
+        except Exception:
+            available = False
+
+        def update_ui():
+            try:
+                msg_list = self.query_one(MessageList)
+                if available:
+                    msg_list.add_system_message(f"[green]✓ LM Studio: Detectado en {lm_studio_url}[/green]")
+                else:
+                    msg_list.add_system_message(
+                        f"[dim]LM Studio: no detectado en {lm_studio_url}\n"
+                        f"  (usa Ctrl+P → Toggle Mode para activar local)[/dim]"
+                    )
+            except Exception:
+                pass
+
+        self.app.call_from_thread(update_ui)
 
     def _setup_logging(self) -> None:
         """Deprecated - use session_log module instead."""
@@ -271,7 +303,7 @@ class ChatScreen(Screen):
 
     def _parse_changes(self, content: str) -> list:
         """Parse code changes from message content."""
-        from ..session.models import CodeChange
+        from ....session.models import CodeChange
 
         changes = []
         current_file = None

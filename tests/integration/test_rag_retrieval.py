@@ -270,18 +270,14 @@ Responde basándote únicamente en el contexto proporcionado.""",
         if not minimax_api_key:
             pytest.skip("MINIMAX_API_KEY not set")
 
-        from langchain_huggingface import HuggingFaceEmbeddings
         from src.infrastructure.adapters.cloud_llm_adapter import CloudLLMAdapter
+        from src.infrastructure.adapters.hf_embedding_adapter import HFEmbeddingAdapter
         from src.infrastructure.adapters.chromadb_adapter import ChromaDBAdapter
         from src.infrastructure.adapters.langchain_rag_adapter import LangChainRAGAdapter
         from src.infrastructure.adapters.langchain_loader_adapter import LangChainLoaderAdapter
         from src.application.services.rag_service import RAGService
 
-        embeddings = HuggingFaceEmbeddings(
-            model_name='BAAI/bge-large-en-v1.5',
-            model_kwargs={'device': 'cpu'},
-            encode_kwargs={'normalize_embeddings': True, 'batch_size': 32}
-        )
+        embeddings = HFEmbeddingAdapter(model_name='BAAI/bge-large-en-v1.5')
 
         store = ChromaDBAdapter(embedding_port=embeddings, persist_directory='./chroma_db')
         loader = LangChainLoaderAdapter()

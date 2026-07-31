@@ -7,11 +7,45 @@ Estos schemas definen la estructura de requests y responses de los endpoints Fas
 from datetime import datetime
 from typing import Any
 
+from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class APIException(HTTPException):
+    """
+    Excepción custom para errores de API con formato consistente.
+
+    Args:
+        error: Tipo/categoría de error
+        message: Mensaje descriptivo para el usuario
+        detail: Detalles técnicos adicionales
+        status_code: Código HTTP (default 500)
+    """
+
+    def __init__(
+        self,
+        error: str,
+        message: str,
+        detail: str | None = None,
+        status_code: int = 500,
+    ):
+        super().__init__(
+            status_code=status_code,
+            detail={
+                "error": error,
+                "message": message,
+                "detail": detail,
+            },
+        )
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # REQUEST SCHEMAS
 # ═══════════════════════════════════════════════════════════════════════════
+
+
+# Providers permitidos (anti open-proxy / SSRF)
+_ALLOWED_PROVIDERS = {"openai", "anthropic", "google", "groq", "minimax", "deepseek", "lmstudio"}
 
 
 class QueryRequest(BaseModel):
@@ -23,10 +57,13 @@ class QueryRequest(BaseModel):
         top_k: Número de documentos a recuperar (default: 4)
         max_tokens: Máximo de tokens en la respuesta (default: 512)
         stream: Si True, retorna respuesta en streaming (default: False)
-        # provider: Proveedor cloud
-        # (openai, anthropic, google, groq, minimax, deepseek). None = local
-        api_key: API key para provider cloud (None = usa variable de entorno)
+        provider: Proveedor cloud
+            (openai, anthropic, google, groq, minimax, deepseek, lmstudio). None = local
         model: Modelo específico del provider (None = usa default)
+
+    Note:
+        El campo ``api_key`` fue removido por seguridad (open-proxy CVE).
+        Las API keys solo se leen desde variables de entorno del servidor.
 
     Example:
         {
@@ -35,7 +72,6 @@ class QueryRequest(BaseModel):
             "max_tokens": 512,
             "stream": false,
             "provider": "openai",
-            "api_key": "sk-...",
             "model": "gpt-4o-mini"
         }
     """
@@ -43,7 +79,7 @@ class QueryRequest(BaseModel):
     question: str = Field(
         ...,
         min_length=1,
-        max_length=10000,
+        max_length=2000,
         description="La pregunta del usuario",
         examples=["¿Qué es el cálculo diferencial?"],
     )
@@ -59,14 +95,10 @@ class QueryRequest(BaseModel):
     provider: str | None = Field(
         default=None,
         description=(
-            "Proveedor cloud (openai, anthropic, google, groq, minimax, deepseek). None = local"
+            "Proveedor cloud (openai, anthropic, google, groq, minimax, deepseek, lmstudio). "
+            "None = local"
         ),
         examples=[None, "openai", "minimax"],
-    )
-    api_key: str | None = Field(
-        default=None,
-        description="API key para provider cloud. None = usa variable de entorno",
-        examples=[None],
     )
     model: str | None = Field(
         default=None,
@@ -82,14 +114,45 @@ class QueryRequest(BaseModel):
             raise ValueError("La pregunta no puede estar vacía")
         return v.strip()
 
+    @field_validator("provider")
+    @classmethod
+    def validate_provider(cls, v: str | None) -> str | None:
+        """Valida que el provider esté en la allowlist (anti SSRF/open-proxy)."""
+        if v is None:
+            return v
+        v_lower = v.lower().strip()
+        if v_lower not in _ALLOWED_PROVIDERS:
+            raise ValueError(
+                f"Provider '{v}' no soportado. Permitidos: {sorted(_ALLOWED_PROVIDERS)}"
+            )
+        return v_lower
+
+    @field_validator("model")
+    @classmethod
+    def validate_model(cls, v: str | None) -> str | None:
+        """Valida que el model no contenga metacaracteres sospechosos."""
+        if v is None:
+            return v
+        if len(v) > 128:
+            raise ValueError("model demasiado largo (max 128 chars)")
+        # Rechazar path traversal / shell metachars en model
+        forbidden = {"..", "/", "\\", ";", "|", "&", "$", "`", "\n", "\r"}
+        if any(ch in v for ch in forbidden):
+            raise ValueError("model contiene caracteres no permitidos")
+        return v
+
 
 class IngestFileRequest(BaseModel):
     """
     Request para ingerir un archivo individual.
 
     Attributes:
-        file_path: Ruta absoluta o relativa al archivo
+        file_path: Ruta relativa al archivo (debe estar dentro de DOCS_PATH)
         force: Si True, re-ingesta incluso si ya existe (default: False)
+
+    Note:
+        Por seguridad, la ruta (tras ``resolve()``) debe estar dentro de
+        ``DOCS_PATH``. Symlinks que escapen del base dir son rechazados.
 
     Example:
         {
@@ -101,7 +164,8 @@ class IngestFileRequest(BaseModel):
     file_path: str = Field(
         ...,
         min_length=1,
-        description="Ruta al archivo a ingerir",
+        max_length=512,
+        description="Ruta al archivo a ingerir (debe estar dentro de DOCS_PATH)",
         examples=["./docs_to_ingest/matematicas.pdf"],
     )
     force: bool = Field(
@@ -114,9 +178,13 @@ class IngestDirectoryRequest(BaseModel):
     Request para ingerir un directorio completo.
 
     Attributes:
-        dir_path: Ruta absoluta o relativa al directorio
+        dir_path: Ruta relativa al directorio (debe estar dentro de DOCS_PATH)
         recursive: Si True, busca recursivamente en subdirectorios (default: True)
         force: Si True, re-ingesta incluso si ya existe (default: False)
+
+    Note:
+        Por seguridad, la ruta (tras ``resolve()``) debe estar dentro de
+        ``DOCS_PATH``. Symlinks que escapen del base dir son rechazados.
 
     Example:
         {
@@ -129,7 +197,8 @@ class IngestDirectoryRequest(BaseModel):
     dir_path: str = Field(
         ...,
         min_length=1,
-        description="Ruta al directorio a ingerir",
+        max_length=512,
+        description="Ruta al directorio a ingerir (debe estar dentro de DOCS_PATH)",
         examples=["./docs_to_ingest"],
     )
     recursive: bool = Field(
@@ -154,7 +223,7 @@ class DeleteDocumentRequest(BaseModel):
     """
 
     document_id: str = Field(
-        ..., min_length=1, description="ID del documento a eliminar", examples=["chunk_001"]
+        ..., min_length=1, max_length=256, description="ID del documento a eliminar", examples=["chunk_001"]
     )
 
 
@@ -175,7 +244,7 @@ class SourceDocument(BaseModel):
 
     Example:
         {
-            "content": "El cálculo diferencial estudia las tasas de cambio...",
+            "content": "El cálulo diferencial estudia las tasas de cambio...",
             "metadata": {"source": "matematicas.pdf", "page": 1},
             "id": "chunk_001",
             "score": 0.85
@@ -280,38 +349,38 @@ class IngestResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     """
-    Response de health check.
+    Response de health check (público — sin internals).
 
     Attributes:
         status: Estado del sistema ("healthy", "degraded", "unhealthy")
         version: Versión de la aplicación
-        model: Modelo LLM cargado
-        documents_count: Número de documentos en el índice
         timestamp: Fecha y hora del check
 
     Example:
         {
             "status": "healthy",
             "version": "1.0.0",
-            "model": "mistral-7b-instruct-v0.3.Q4_K_M.gguf",
-            "documents_count": 4843,
             "timestamp": "2026-03-25T10:30:45.123456"
         }
     """
 
     status: str = Field(..., description="Estado del sistema")
     version: str = Field(default="1.0.0", description="Versión de la aplicación")
+    timestamp: datetime = Field(default_factory=datetime.now, description="Fecha y hora")
+
+
+class HealthDetailResponse(HealthResponse):
+    """Response de health check detallado (requiere admin)."""
+
     model: str = Field(default="unknown", description="Modelo LLM cargado")
     embedding_model: str = Field(default="unknown", description="Modelo de embeddings")
     documents_count: int = Field(default=0, description="Documentos en el índice")
-    chromadb_status: str = Field(default="unknown", description="Estado de ChromaDB (healthy/unhealthy)")
-    redis_status: str = Field(default="unknown", description="Estado de Redis (healthy/unhealthy/none)")
-    timestamp: datetime = Field(default_factory=datetime.now, description="Fecha y hora")
+    chromadb_status: str = Field(default="unknown", description="Estado de ChromaDB")
 
 
 class MetricsResponse(BaseModel):
     """
-    Response con métricas del sistema.
+    Response con métricas del sistema (requiere admin).
 
     Attributes:
         total_queries: Total de consultas realizadas
@@ -361,7 +430,7 @@ class DeleteResponse(BaseModel):
 
 class ListDocumentsResponse(BaseModel):
     """
-    Response de listado de documentos.
+    Response de listado de documentos (requiere admin).
 
     Attributes:
         total: Número total de documentos
@@ -382,7 +451,7 @@ class ListDocumentsResponse(BaseModel):
     """
 
     total: int = Field(..., description="Total de documentos")
-    documents: list[dict[str, Any]] = Field(
+    documents: list[SourceDocument] = Field(
         default_factory=list, description="Lista de documentos"
     )
     limit: int = Field(default=20, description="Límite aplicado")

@@ -15,12 +15,8 @@ Caracteristicas:
 import logging
 from typing import Any, cast
 
-from src.application.ports.rag_chain_port import RAGChainPort
-from src.application.ports.rag_port import RAGPort
 from src.domain.constants import DEFAULT_RAG_PROMPT
 from src.domain.models import Answer, Document, Query
-from src.domain.ports.document_loader_port import DocumentLoaderPort
-from src.domain.ports.document_store_port import DocumentStorePort
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +40,7 @@ class RAGServiceQueryError(RAGServiceError):
     pass
 
 
-class RAGService(RAGPort):
+class RAGService:
     """
     Orquesta el sistema RAG uniendo los adaptadores de infraestructura.
 
@@ -81,10 +77,12 @@ class RAGService(RAGPort):
 
     def __init__(
         self,
-        chain: RAGChainPort,
-        doc_store_adapter: DocumentStorePort,
-        loader_adapter: DocumentLoaderPort,
+        chain,
+        doc_store_adapter,
+        loader_adapter,
         top_k: int = 4,
+        reranker: Any = None,
+        hybrid_search_enabled: bool = False,
     ):
         """
         Inicializa el servicio RAG.
@@ -94,6 +92,9 @@ class RAGService(RAGPort):
             doc_store_adapter: Adapter para el almacén de documentos
             loader_adapter: Adapter para carga de documentos
             top_k: Número de documentos a recuperar (default: 4)
+            reranker: Reranker opcional (implementa rerank()). None = sin reranking.
+            hybrid_search_enabled: Si True, usa búsqueda híbrida (semántica + BM25)
+                cuando el doc_store la soporte. Default: False.
 
         Raises:
             ValueError: Si top_k es menor a 1
@@ -105,6 +106,8 @@ class RAGService(RAGPort):
         self.doc_store = doc_store_adapter
         self.loader = loader_adapter
         self.top_k = top_k
+        self.reranker = reranker
+        self.hybrid_search_enabled = hybrid_search_enabled
 
         logger.info(f"RAGService inicializado con chain={type(chain).__name__}, top_k={top_k}")
 
@@ -185,7 +188,6 @@ class RAGService(RAGPort):
         question: str,
         provider: str | None = None,
         model: str | None = None,
-        api_key: str | None = None,
         max_tokens: int | None = None,
     ) -> dict[str, Any]:
         """
@@ -193,10 +195,14 @@ class RAGService(RAGPort):
 
         Args:
             question: La pregunta del usuario
-        # provider: Proveedor cloud
-        # (openai, anthropic, google, groq, minimax, deepseek). None = local.
+            provider: Proveedor cloud
+                (openai, anthropic, google, groq, minimax, deepseek). None = local.
             model: Modelo específico del provider (None = usa default)
-            api_key: API key para provider cloud (None = usa .env)
+            max_tokens: Máximo de tokens en la respuesta
+
+        Note:
+            Las API keys solo se leen desde variables de entorno del servidor.
+            El campo ``api_key`` fue removido por seguridad (open-proxy CVE).
 
         Returns:
             Diccionario con:
@@ -217,7 +223,7 @@ class RAGService(RAGPort):
 
         try:
             if provider:
-                result = self._ask_with_cloud_llm(query.text, provider, model, api_key)
+                result = self._ask_with_cloud_llm(query.text, provider, model)
             else:
                 result = self.chain.invoke(query.text)
 
@@ -257,7 +263,6 @@ class RAGService(RAGPort):
         question: str,
         provider: str,
         model: str | None = None,
-        api_key: str | None = None,
     ) -> dict[str, Any]:
         """
         Ejecuta consulta RAG con LLM cloud (no-LangChain).
@@ -272,7 +277,6 @@ class RAGService(RAGPort):
             question: La pregunta
             provider: Provider cloud
             model: Modelo específico (None = default)
-            api_key: API key (None = .env)
 
         Returns:
             Dict con 'answer' y 'context'
@@ -281,10 +285,10 @@ class RAGService(RAGPort):
 
         try:
             cloud_llm = LLMAdapterFactory.create_cloud_adapter(
-                provider=provider, model=model, api_key=api_key
+                provider=provider, model=model
             )
 
-            retrieved = self.doc_store.search_similar(question, k=self.top_k)
+            retrieved = self._retrieve_documents(question)
 
             context_parts = []
             for doc in retrieved:
@@ -311,6 +315,61 @@ class RAGService(RAGPort):
         except Exception as e:
             logger.error(f"Error con LLM cloud {provider}: {e}")
             raise RAGServiceQueryError(f"Cloud LLM error: {e}") from e
+
+    def _retrieve_documents(self, question: str) -> list[Any]:
+        """
+        Recupera documentos relevantes aplicando hybrid search + reranking si están habilitados.
+
+        Flujo:
+        1. Si hybrid_search_enabled y el doc_store soporta search_hybrid:
+           → usa búsqueda híbrida (semántica + BM25 con RRF)
+        2. Si no:
+           → usa search_similar (solo semántica)
+        3. Si hay reranker configurado:
+           → recupera más documentos (top_k * 3) y re-ordena con cross-encoder
+           → retorna top_k finales
+
+        Args:
+            question: La pregunta del usuario
+
+        Returns:
+            Lista de documentos recuperados (y re-ordenados si hay reranker)
+        """
+        # Determinar cuántos documentos recuperar inicialmente
+        # Si hay reranker, recuperamos más para que tenga más opciones
+        retrieval_k = self.top_k * 3 if self.reranker is not None else self.top_k
+
+        # Búsqueda híbrida o solo semántica
+        use_hybrid = (
+            self.hybrid_search_enabled
+            and hasattr(self.doc_store, "keyword_search")
+            and getattr(self.doc_store, "keyword_search", None) is not None
+        )
+
+        if use_hybrid:
+            logger.debug(f"Usando búsqueda híbrida (k={retrieval_k})")
+            retrieved = self.doc_store.search_hybrid(
+                question, k=retrieval_k
+            )
+        else:
+            logger.debug(f"Usando búsqueda semántica (k={retrieval_k})")
+            retrieved = self.doc_store.search_similar(question, k=retrieval_k)
+
+        # Aplicar reranking si está configurado
+        if self.reranker is not None:
+            if hasattr(self.reranker, "is_available") and not self.reranker.is_available():
+                logger.warning("Reranker no disponible, usando resultados sin re-ordenar")
+            else:
+                logger.debug(
+                    f"Aplicando reranking: {len(retrieved)} → top_k={self.top_k}"
+                )
+                retrieved = self.reranker.rerank(
+                    query=question,
+                    documents=retrieved,
+                    top_k=self.top_k,
+                )
+
+        return retrieved
 
     def ask_stream(
         self,
@@ -348,7 +407,7 @@ class RAGService(RAGPort):
 
             try:
                 cloud_llm = LLMAdapterFactory.create_cloud_adapter(provider=provider)
-                retrieved = self.doc_store.search_similar(query.text, k=self.top_k)
+                retrieved = self._retrieve_documents(query.text)
                 context_parts = [
                     doc.content if hasattr(doc, "content") else str(doc)
                     for doc in retrieved

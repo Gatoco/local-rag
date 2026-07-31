@@ -12,14 +12,12 @@ from langchain.chains import create_retrieval_chain
 from langchain.chains.combine_documents import create_stuff_documents_chain
 from langchain_core.prompts import ChatPromptTemplate
 
-from src.application.ports.rag_chain_port import RAGChainPort
-from src.domain.ports.document_store_port import DocumentStorePort
-from src.domain.ports.llm_port import LLMPort
+
 
 logger = logging.getLogger(__name__)
 
 
-class LangChainRAGAdapter(RAGChainPort):
+class LangChainRAGAdapter:
     """
     Adapter que implementa RAGChainPort usando LangChain.
 
@@ -43,8 +41,8 @@ class LangChainRAGAdapter(RAGChainPort):
 
     def __init__(
         self,
-        llm_adapter: LLMPort,
-        doc_store: DocumentStorePort,
+        llm_adapter,
+        doc_store,
         prompt_template: str,
         top_k: int = 4,
     ):
@@ -55,8 +53,16 @@ class LangChainRAGAdapter(RAGChainPort):
             llm_adapter: Adapter del LLM (para obtener el modelo)
             doc_store: Adapter del almacén de documentos
             prompt_template: Template para el prompt RAG
-            top_k: Número de documentos a recuperar
+            top_k: Número de documentos a recuperar (debe ser >= 1)
+
+        Raises:
+            ValueError: Si top_k es menor a 1 o prompt_template está vacío
         """
+        if not isinstance(top_k, int) or top_k < 1:
+            raise ValueError(f"top_k debe ser un entero positivo, got {top_k}")
+        if not prompt_template or not prompt_template.strip():
+            raise ValueError("prompt_template no puede estar vacío")
+
         self.llm = llm_adapter.get_model()
         self.doc_store = doc_store
         self.prompt_template = prompt_template
@@ -86,6 +92,9 @@ class LangChainRAGAdapter(RAGChainPort):
 
         logger.debug("Cadenas LangChain inicializadas correctamente")
 
+    # Tamaño máximo de input para evitar prompts excesivos (tokens ~ chars/4)
+    _MAX_INPUT_CHARS = 8000
+
     def invoke(self, input_text: str) -> dict[str, Any]:
         """
         Ejecuta la cadena RAG con el input dado.
@@ -103,6 +112,13 @@ class LangChainRAGAdapter(RAGChainPort):
         """
         logger.debug(f"Ejecutando RAG chain con input: {input_text[:100]}...")
 
+        # Truncar input excesivamente largo para evitar exceder el contexto del LLM
+        if len(input_text) > self._MAX_INPUT_CHARS:
+            logger.warning(
+                f"Input truncado: {len(input_text)} -> {self._MAX_INPUT_CHARS} caracteres"
+            )
+            input_text = input_text[: self._MAX_INPUT_CHARS]
+
         try:
             response = self.rag_chain.invoke({"input": input_text})
 
@@ -117,31 +133,47 @@ class LangChainRAGAdapter(RAGChainPort):
             logger.error(f"Error en RAG chain: {e}", exc_info=True)
             raise
 
-    def get_retriever(self) -> Any:
+    def get_retriever(self, search_kwargs: dict[str, Any] | None = None) -> Any:
         """
         Obtiene el retriever subyacente.
+
+        Args:
+            search_kwargs: Argumentos de búsqueda opcionales (ej. {"k": 10}).
+                Si se omite, usa self.top_k.
 
         Returns:
             El retriever configurado con search_kwargs
         """
-        return self.doc_store.get_retriever(search_kwargs={"k": self.top_k})
+        kwargs = {"k": self.top_k}
+        if search_kwargs:
+            kwargs.update(search_kwargs)
+        return self.doc_store.get_retriever(search_kwargs=kwargs)
 
-    def update_retriever_config(self, search_kwargs: dict[str, Any]) -> None:
+    def update_retriever_config(self, config: dict[str, Any]) -> None:
         """
-        Actualiza la configuración del retriever.
+        Actualiza la configuración del retriever dinámicamente.
+
+        Claves reconocidas:
+            - k: Nuevo valor de top_k (debe ser >= 1)
+
+        Claves desconocidas se ignoran silenciosamente. Un dict vacío no hace nada.
 
         Args:
-            search_kwargs: Nuevos parámetros de búsqueda
+            config: Diccionario con la configuración a actualizar
         """
-        logger.debug(f"Actualizando retriever config: {search_kwargs}")
-
-        # Actualizar top_k si está presente
-        if "k" in search_kwargs:
-            self.top_k = search_kwargs["k"]
-
-        # Nota: LangChain retrievers son inmutables, hay que recrear
-        # En una implementación futura, podríamos hacer esto más eficiente
-        logger.info(f"top_k actualizado a {self.top_k}")
+        if not config:
+            return
+        new_k = config.get("k")
+        if new_k is not None:
+            if not isinstance(new_k, int) or new_k < 1:
+                raise ValueError(f"top_k debe ser un entero positivo, got {new_k}")
+            self.top_k = new_k
+            # Recrear el retriever con el nuevo top_k
+            self.rag_chain = create_retrieval_chain(
+                retriever=self.get_retriever(),
+                combine_docs_chain=self.combine_docs_chain,
+            )
+            logger.debug(f"Retriever config actualizado: top_k={self.top_k}")
 
     def get_chain_info(self) -> dict[str, Any]:
         """

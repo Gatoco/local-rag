@@ -31,7 +31,7 @@ import argparse
 import logging
 
 from dotenv import load_dotenv
-from colorama import Fore, Style, init
+from rich.console import Console
 
 # Cargar variables de entorno
 load_dotenv()
@@ -44,6 +44,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+console = Console()
+
 
 def initialize_rag_service():
     """Inicializa el servicio RAG para la API."""
@@ -53,19 +55,24 @@ def initialize_rag_service():
     from src.infrastructure.adapters.langchain_loader_adapter import LangChainLoaderAdapter
     from src.infrastructure.adapters.langchain_rag_adapter import LangChainRAGAdapter
     from src.application.services.rag_service import RAGService
-    from src.infrastructure.utils.dependency_validator import DependencyValidator, validate_gguf_model
 
-    print(f"{Fore.CYAN}{Style.BRIGHT}=== INICIALIZANDO SERVIDOR API RAG ==={Style.RESET_ALL}")
+    console.print("[bold cyan]=== INICIALIZANDO SERVIDOR API RAG ===[/]")
 
     # Validar dependencias
-    validator = DependencyValidator()
-    if not validator.validate_all():
-        print(f"{Fore.RED}[!] Error: Faltan dependencias. Ejecuta: {validator.get_install_command()}{Style.RESET_ALL}")
+    missing = []
+    for mod in ("langchain", "chromadb", "llama_cpp"):
+        try:
+            __import__(mod)
+        except ImportError:
+            missing.append(mod)
+    if missing:
+        console.print(f"[red][!] Error: Faltan dependencias: {', '.join(missing)}[/]")
         sys.exit(1)
 
     # Configuración
     embedding_model = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
-    model_path = os.getenv("LLAMA_CPP_MODEL_PATH", "./models/mistral-7b-instruct-v0.3.Q4_K_M.gguf")
+    default_model = "./models/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf"
+    model_path = os.getenv("LLAMA_CPP_MODEL_PATH", default_model)
     chroma_db_path = os.getenv("CHROMA_DB_PATH", "./chroma_db")
     top_k = int(os.getenv("TOP_K_DOCUMENTS", "4"))
     n_gpu_layers = int(os.getenv("N_GPU_LAYERS", "0"))
@@ -73,36 +80,50 @@ def initialize_rag_service():
 
     # Validar modelo
     if not os.path.exists(model_path):
-        print(f"{Fore.RED}[!] ERROR: Modelo GGUF no encontrado en: {model_path}{Style.RESET_ALL}")
-        print(f"{Fore.YELLOW}    Descarga un modelo: python download_model.py{Style.RESET_ALL}")
+        # Bootstrap automático: descarga TinyLlama si no hay modelo configurado
+        if model_path == default_model:
+            os.makedirs(os.path.dirname(model_path), exist_ok=True)
+            model_url = (
+                "https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/"
+                "tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf"
+            )
+            console.print("[yellow][!] Modelo no encontrado, descargando TinyLlama-1.1B (~780 MB)...[/]")
+            import urllib.request
+            urllib.request.urlretrieve(model_url, model_path)
+            console.print("[green]    ✓ Modelo descargado.[/]")
+        else:
+            console.print(f"[red][!] ERROR: Modelo GGUF no encontrado en: {model_path}[/]")
+            console.print(f"[yellow]    Descarga un modelo o vuelve al default: {default_model}[/]")
+            sys.exit(1)
+
+    size_mb = os.path.getsize(model_path) / (1024 * 1024)
+    if size_mb < 100:
+        console.print(f"[red][!] ERROR: Modelo incompleto ({size_mb:.1f} MB < 100 MB)[/]")
+        sys.exit(1)
+    with open(model_path, "rb") as f:
+        header = f.read(4)
+    if header != b"GGUF":
+        console.print("[red][!] ERROR: Modelo corrupto (header inválido)[/]")
         sys.exit(1)
 
-    model_info = validate_gguf_model(model_path)
-    if not model_info['valid_header']:
-        print(f"{Fore.RED}[!] ERROR: Modelo corrupto (header inválido){Style.RESET_ALL}")
-        sys.exit(1)
-    if not model_info['valid_size']:
-        print(f"{Fore.RED}[!] ERROR: Modelo incompleto (< 100MB){Style.RESET_ALL}")
-        sys.exit(1)
-
-    print(f"{Fore.YELLOW}[*] Cargando componentes...{Style.RESET_ALL}")
+    console.print("[yellow][*] Cargando componentes...[/]")
 
     # Cargar embeddings
-    print(f"{Fore.YELLOW}    → Embeddings: {embedding_model}")
+    console.print(f"[yellow]    → Embeddings: {embedding_model}[/]")
     embedding_adapter = HFEmbeddingAdapter(model_name=embedding_model)
-    print(f"{Fore.GREEN}    ✓ Embeddings listo.{Style.RESET_ALL}")
+    console.print("[green]    ✓ Embeddings listo.[/]")
 
     # Cargar LLM
     model_name = os.path.basename(model_path)
     gpu_info = f"(GPU: {n_gpu_layers} capas)" if n_gpu_layers > 0 else "(CPU)"
-    print(f"{Fore.YELLOW}    → LLM: {model_name} {gpu_info}")
+    console.print(f"[yellow]    → LLM: {model_name} {gpu_info}[/]")
     llm_adapter = LlamaCppLLMAdapter(
         model_path=model_path,
         n_ctx=n_ctx,
         n_gpu_layers=n_gpu_layers,
         verbose=False,
     )
-    print(f"{Fore.GREEN}    ✓ LLM listo.{Style.RESET_ALL}")
+    console.print("[green]    ✓ LLM listo.[/]")
 
     # Cargar loader
     chunk_size = int(os.getenv("CHUNK_SIZE", "1000"))
@@ -110,12 +131,12 @@ def initialize_rag_service():
     loader_adapter = LangChainLoaderAdapter(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
 
     # Cargar ChromaDB
-    print(f"{Fore.YELLOW}    → ChromaDB: {chroma_db_path}")
+    console.print(f"[yellow]    → ChromaDB: {chroma_db_path}[/]")
     doc_store_adapter = ChromaDBAdapter(
         embedding_port=embedding_adapter,
         persist_directory=chroma_db_path
     )
-    print(f"{Fore.GREEN}    ✓ ChromaDB listo.{Style.RESET_ALL}")
+    console.print("[green]    ✓ ChromaDB listo.[/]")
 
     # Crear LangChain RAG Adapter (desacoplado)
     prompt_template = """
@@ -151,9 +172,9 @@ RESPUESTA TÉCNICA:
         top_k=top_k
     )
 
-    print(f"{Fore.GREEN}[+] SISTEMA RAG OPERATIVO{Style.RESET_ALL}")
-    print(f"{Fore.CYAN}    Modelo: {model_name}{Style.RESET_ALL}")
-    print(f"{Fore.CYAN}    Embeddings: {embedding_model}{Style.RESET_ALL}")
+    console.print("[green][+] SISTEMA RAG OPERATIVO[/]")
+    console.print(f"[cyan]    Modelo: {model_name}[/]")
+    console.print(f"[cyan]    Embeddings: {embedding_model}[/]")
 
     return rag_service
 
@@ -191,12 +212,12 @@ def run_server(host: str = "0.0.0.0", port: int = 8000, reload: bool = False):
     server = uvicorn.Server(config)
 
     # Imprimir información
-    print(f"\n{Fore.CYAN}{Style.BRIGHT}=== SERVIDOR API EJECUTÁNDOSE ==={Style.RESET_ALL}")
-    print(f"{Fore.GREEN}    URL: http://{host}:{port}")
-    print(f"{Fore.GREEN}    Docs: http://{host}:{port}/docs")
-    print(f"{Fore.GREEN}    Redoc: http://{host}:{port}/redoc")
-    print(f"{Fore.GREEN}    Health: http://{host}:{port}/api/v1/health{Style.RESET_ALL}")
-    print(f"\n{Fore.YELLOW}Presiona Ctrl+C para detener{Style.RESET_ALL}\n")
+    console.print("\n[bold cyan]=== SERVIDOR API EJECUTÁNDOSE ===[/]")
+    console.print(f"[green]    URL: http://{host}:{port}[/]")
+    console.print(f"[green]    Docs: http://{host}:{port}/docs[/]")
+    console.print(f"[green]    Redoc: http://{host}:{port}/redoc[/]")
+    console.print(f"[green]    Health: http://{host}:{port}/api/v1/health[/]")
+    console.print("\n[yellow]Presiona Ctrl+C para detener[/]\n")
 
     # Ejecutar servidor
     server.run()
@@ -246,7 +267,7 @@ Endpoints:
     try:
         run_server(host=args.host, port=args.port, reload=args.reload)
     except KeyboardInterrupt:
-        print(f"\n{Fore.YELLOW}Servidor detenido por el usuario{Style.RESET_ALL}")
+        console.print("\n[yellow]Servidor detenido por el usuario[/]")
     except Exception as e:
         logger.error(f"Error al ejecutar servidor: {e}", exc_info=True)
         sys.exit(1)

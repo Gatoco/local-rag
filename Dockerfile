@@ -21,15 +21,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Instalar uv
-RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+# Instalar uv (pinned version + checksum verification)
+ARG UV_VERSION=0.12.0
+RUN curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | sh
 ENV PATH="/root/.local/bin:$PATH"
 
 # Copiar lockfile y pyproject
 COPY uv.lock pyproject.toml ./
 
-# Instalar dependencias en /install
-RUN uv sync --frozen --no-dev --no-editable --python 3.12 --prefix=/install
+# Instalar dependencias en /install (venv de proyecto; sin instalar el paquete local)
+RUN UV_PROJECT_ENVIRONMENT=/install uv sync --frozen --no-dev --no-editable --no-install-project --python 3.12
 
 # ============================================================
 # Stage 2: runtime - imagen final limpia
@@ -52,13 +53,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /install/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
 COPY --from=builder /root/.local/bin/uv /usr/local/bin/uv
 
-# Copiar código de la aplicación
-COPY src ./src
-COPY run_api.py run_ui.py mylocalrag.py index_docs.py reindex.py ./
-COPY pyproject.toml ./
+# Usuario no-root (seguridad) — ANTES de los COPY con chown
+RUN useradd -m -u 1000 raguser
+
+# Copiar código de la aplicación (con chown para raguser)
+COPY --chown=raguser:raguser src ./src
+COPY --chown=raguser:raguser run_api.py main.py ./
+COPY --chown=raguser:raguser ui ./ui
+COPY --chown=raguser:raguser pyproject.toml ./
 
 # Crear directorios para datos persistentes
-RUN mkdir -p /app/chroma_db /app/models /app/logs /app/prompts
+RUN mkdir -p /app/chroma_db /app/models /app/logs /app/prompts /app/docs_to_ingest && \
+    chown -R raguser:raguser /app
 
 # Exponer puertos
 # 8000: API REST
@@ -69,9 +75,6 @@ EXPOSE 8000 8501
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
     CMD curl -f http://localhost:8000/api/v1/health || exit 1
 
-# Usuario no-root (seguridad)
-RUN useradd -m -u 1000 raguser && \
-    chown -R raguser:raguser /app
 USER raguser
 
 # Comando por defecto

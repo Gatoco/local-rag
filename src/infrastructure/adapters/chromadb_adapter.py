@@ -6,6 +6,7 @@ import chromadb
 from chromadb import EmbeddingFunction
 
 from langchain_core.documents import Document
+from langchain_core.retrievers import BaseRetriever
 
 
 
@@ -20,13 +21,14 @@ class ChromaDBConnectionError(ChromaDBError):
     pass
 
 
-class _ChromaDBRetriever:
-    def __init__(self, collection, k: int = 4):
-        self._collection = collection
-        self.k = k
+class _ChromaDBRetriever(BaseRetriever):
+    """Retriever sobre ChromaDB compatible con langchain-core (Runnable)."""
 
-    def invoke(self, query: str) -> list[Document]:
-        results = self._collection.query(
+    k: int = 4
+    collection: Any = None
+
+    def _get_relevant_documents(self, query: str) -> list[Document]:
+        results = self.collection.query(
             query_texts=[query],
             n_results=self.k,
             include=["documents", "metadatas", "distances"],

@@ -7,6 +7,8 @@ Estos schemas definen la estructura de requests y responses de los endpoints Fas
 from datetime import datetime
 from typing import Any
 
+from fastapi import HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -387,3 +389,48 @@ class ListDocumentsResponse(BaseModel):
     )
     limit: int = Field(default=20, description="Límite aplicado")
     offset: int = Field(default=0, description="Offset aplicado")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# EXCEPTIONS
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class APIException(HTTPException):
+    """
+    Excepción de error de la API con cuerpo estructurado.
+
+    Subclase de HTTPException para que FastAPI la renderice sin handler
+    registrado, conservando los campos de QueryError en el body.
+
+    Attributes:
+        error: Tipo de error (ej: "query_error", "not_found")
+        message: Mensaje descriptivo
+        detail: Detalles adicionales (opcional)
+        status_code: Código HTTP (default 500)
+
+    Example:
+        raise APIException(
+            error="query_error",
+            message="Error executing query",
+            detail="...",
+        )
+    """
+
+    def __init__(
+        self,
+        error: str,
+        message: str,
+        detail: str | None = None,
+        status_code: int = 500,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(status_code=status_code, detail=message, headers=headers)
+        self.error = error
+        self.message = message
+        self.detail = detail
+
+    def to_response(self) -> JSONResponse:
+        """Renderiza la excepción como respuesta JSON de la API."""
+        body = QueryError(error=self.error, message=self.message, detail=self.detail)
+        return JSONResponse(status_code=self.status_code, content=body.model_dump())

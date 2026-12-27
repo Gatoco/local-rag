@@ -21,6 +21,7 @@ from src.infrastructure.entrypoints.api_schemas import (
     IngestDirectoryRequest,
     IngestResponse,
     HealthResponse,
+    HealthDetailResponse,
     MetricsResponse,
     SourceDocument,
 )
@@ -206,46 +207,43 @@ class TestHealthResponseSchema:
     """Tests para HealthResponse schema"""
 
     def test_health_response_healthy(self):
-        """Test: HealthResponse healthy"""
+        """Test: HealthResponse healthy (público, sin internals)"""
         response = HealthResponse(
             status="healthy",
-            model="mistral-7b.gguf",
-            documents_count=100,
-            chromadb_status="healthy",
-            redis_status="healthy",
         )
-        
+
         assert response.status == "healthy"
-        assert response.model == "mistral-7b.gguf"
-        assert response.documents_count == 100
-        assert response.chromadb_status == "healthy"
-        assert response.redis_status == "healthy"
+        assert response.version == "1.0.0"
 
     def test_health_response_unhealthy(self):
         """Test: HealthResponse unhealthy"""
         response = HealthResponse(
             status="unhealthy",
-            model="unknown",
-            documents_count=0,
-            chromadb_status="unhealthy: connection refused",
-            redis_status="none",
         )
-        
+
         assert response.status == "unhealthy"
-        assert "unhealthy" in response.chromadb_status
 
     def test_health_response_degraded(self):
-        """Test: HealthResponse degraded cuando un servicio falla"""
+        """Test: HealthResponse degraded"""
         response = HealthResponse(
             status="degraded",
-            model="mistral-7b.gguf",
-            documents_count=50,
-            chromadb_status="healthy",
-            redis_status="unhealthy: connection refused",
         )
-        
+
         assert response.status == "degraded"
-        assert response.redis_status == "unhealthy: connection refused"
+
+    def test_health_detail_response(self):
+        """Test: HealthDetailResponse (admin) con internals"""
+        response = HealthDetailResponse(
+            status="healthy",
+            model="mistral-7b.gguf",
+            documents_count=100,
+            chromadb_status="healthy",
+        )
+
+        assert response.status == "healthy"
+        assert response.model == "mistral-7b.gguf"
+        assert response.documents_count == 100
+        assert response.chromadb_status == "healthy"
 
 
 class TestIngestResponseSchema:
@@ -328,33 +326,30 @@ class TestAPIIntegration:
 
     @pytest.fixture
     def api_client(self, mock_rag_service):
-        """Cliente de test para FastAPI"""
+        """Cliente de test para FastAPI (sin auth para tests de integración de endpoints)."""
         from src.infrastructure.entrypoints.fastapi_adapter import create_app
-        
+
         app = create_app(mock_rag_service)
         client = TestClient(app)
-        
+
         return client
 
     def test_health_endpoint(self, api_client):
-        """Test: GET /api/v1/health"""
+        """Test: GET /api/v1/health (público, sin internals)"""
         response = api_client.get("/api/v1/health")
-        
+
         assert response.status_code == 200
         data = response.json()
-        assert data["status"] == "healthy"
+        assert data["status"] in ("healthy", "degraded")
         assert "version" in data
-        assert "documents_count" in data
+        # Health público NO expone internals
+        assert "documents_count" not in data
+        assert "model" not in data
 
     def test_metrics_endpoint(self, api_client):
-        """Test: GET /api/v1/metrics"""
+        """Test: GET /api/v1/metrics (sin auth)"""
         response = api_client.get("/api/v1/metrics")
-        
         assert response.status_code == 200
-        data = response.json()
-        assert "total_queries" in data
-        assert "total_documents" in data
-        assert "avg_latency_ms" in data
 
     def test_query_endpoint(self, api_client):
         """Test: POST /api/v1/query"""

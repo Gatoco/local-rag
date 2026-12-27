@@ -233,6 +233,11 @@ class ChatScreen(Screen):
         self._command_history.append(text)
         self._history_index = len(self._command_history)
 
+        # Agent mode: route through the agent orchestrator
+        if self._app.is_agent_mode() and not text.startswith("/"):
+            self.run_worker(self._handle_agent_query(text), exclusive=True)
+            return
+
         from ..macros import get_macro_manager
         macros = get_macro_manager()
 
@@ -298,6 +303,151 @@ class ChatScreen(Screen):
             loading.hide()
             log_error(str(e), query_preview=query[:50])
             msg_list.add_system_message(f"Error: {str(e)}")
+        finally:
+            self._is_streaming = False
+
+    async def _handle_agent_query(self, query: str) -> None:
+        """Handle a query through the agent orchestrator."""
+        import threading
+
+        from ..session_log import log_error, log_event, log_user_message
+
+        msg_list = self.query_one(MessageList)
+        try:
+            loading = self.query_one("#loading-indicator")
+        except Exception:
+            loading = None
+        header = self.query_one(HeaderWidget)
+
+        msg_list.add_user_message(query)
+        if loading:
+            loading.show()
+        self._is_streaming = True
+
+        state = self._session.get_state()
+        log_user_message("user", query, mode=state.mode, provider=state.provider, model=state.model)
+
+        input_tokens = len(query) // 4
+        new_input_total = state.input_tokens + input_tokens
+        self._session.update_state(input_tokens=new_input_total)
+
+        self._session.add_message(role="user", content=query)
+
+        # Setup approval callback: uses a queue to communicate with the modal
+        import queue as queue_module
+
+        approval_queue: queue_module.Queue = queue_module.Queue()
+
+        def approval_callback(command: str, description: str) -> bool:
+            """Called from the agent thread to request bash approval."""
+            # Push the modal from the main thread
+            def show_modal():
+                from ..modals.approval import ApprovalModal
+
+                def on_result(result: bool):
+                    approval_queue.put(result)
+
+                self.app.push_screen(ApprovalModal(command, description), on_result)
+
+            self.app.call_from_thread(show_modal)
+
+            # Block until the user responds
+            return approval_queue.get()
+
+        self._app.set_agent_approval_callback(approval_callback)
+
+        try:
+            orchestrator = self._app.get_agent()
+            if orchestrator is None:
+                msg_list.add_system_message("[red]Agent not initialized. Use /agent to enable.[/red]")
+                loading.hide()
+                self._is_streaming = False
+                return
+
+            import queue as queue_module
+
+            event_queue: queue_module.Queue = queue_module.Queue()
+            sentinel = object()
+
+            def run_agent():
+                """Run the agent in a background thread, pushing events to the queue."""
+                try:
+                    for event in orchestrator.run(query):
+                        event_queue.put(event)
+                except Exception as e:
+                    event_queue.put(("error", str(e)))
+                finally:
+                    event_queue.put(sentinel)
+
+            # Start agent in a thread
+            import threading
+
+            thread = threading.Thread(target=run_agent, daemon=True)
+            thread.start()
+
+            full_response = ""
+            step_count = 0
+
+            # Consume events from the queue, updating UI from the main thread
+            while True:
+                event = event_queue.get(timeout=300)  # 5 min timeout
+
+                if event is sentinel:
+                    break
+
+                if isinstance(event, tuple) and event[0] == "error":
+                    msg_list.add_system_message(f"[red]Agent error: {event[1]}[/red]")
+                    break
+
+                if event.type == "thought":
+                    msg_list.add_system_message(f"[dim italic]🧠 {event.content}[/dim italic]")
+
+                elif event.type == "tool_call":
+                    step_count += 1
+                    tool = event.metadata.get("tool", "unknown")
+                    args_preview = str(event.metadata.get("args", {}))[:100]
+                    msg_list.add_system_message(
+                        f"[bold yellow]⚡ {tool}[/bold yellow] [dim]{args_preview}[/dim]"
+                    )
+
+                elif event.type == "tool_result":
+                    success = event.metadata.get("success", False)
+                    denied = event.metadata.get("denied", False)
+                    if denied:
+                        msg_list.add_system_message("[red]✗ Comando denegado por el usuario[/red]")
+                    elif success:
+                        msg_list.add_system_message("[green]✓ Resultado listo[/green]")
+                    else:
+                        msg_list.add_system_message("[red]✗ Error en herramienta[/red]")
+
+                elif event.type == "answer":
+                    full_response = event.content
+                    loading.hide()
+
+                    output_tokens = len(full_response) // 4
+                    new_output_total = state.output_tokens + output_tokens
+                    self._session.update_state(output_tokens=new_output_total)
+                    header.update_status(input_tokens=new_input_total, output_tokens=new_output_total)
+
+                    log_user_message("assistant", full_response)
+                    log_event("agent_query_completed", steps=step_count, tokens_in=input_tokens, tokens_out=output_tokens)
+
+                    msg_list.add_assistant_message(full_response)
+                    self._session.add_message(role="assistant", content=full_response)
+
+                elif event.type == "error":
+                    msg_list.add_system_message(f"[red]{event.content}[/red]")
+                    log_error(event.content)
+
+                elif event.type == "step":
+                    pass  # Could update loading indicator
+
+            thread.join(timeout=5)
+
+        except Exception as e:
+            loading.hide()
+            log_error(str(e), query_preview=query[:50])
+            msg_list.add_system_message(f"Agent error: {str(e)}")
         finally:
             self._is_streaming = False
 
@@ -528,7 +678,34 @@ class ChatScreen(Screen):
             new_mode = cmd
             self._session.update_state(work_mode=new_mode)
             header.update_status(work_mode=new_mode)
-            msg_list.add_system_message(f"[dim]Switched to {new_mode.upper()} mode[/dim]")
+            if self._app.is_agent_mode():
+                self._app.rebuild_agent()
+                tools_note = "read-only tools" if new_mode == "plan" else "all tools"
+                msg_list.add_system_message(
+                    f"[dim]Switched to {new_mode.upper()} mode ({tools_note})[/dim]"
+                )
+            else:
+                msg_list.add_system_message(f"[dim]Switched to {new_mode.upper()} mode[/dim]")
+            return
+
+        elif cmd == "agent":
+            if not args:
+                status = "on" if self._app.is_agent_mode() else "off"
+                msg_list.add_system_message(f"Agent mode: {status}. Use /agent <on|off>")
+                return
+            if args[0].lower() == "on":
+                self._app.set_agent_mode(True)
+                msg_list.add_system_message(
+                    "[bold green]✓ Agent mode ON[/bold green]\n"
+                    "[dim]The agent can now use tools to interact with your environment.\n"
+                    "Type your request and the agent will think and act step by step.\n"
+                    "Use /agent off to return to chat mode.[/dim]"
+                )
+                header.update_status(work_mode="agent")
+            elif args[0].lower() == "off":
+                self._app.set_agent_mode(False)
+                msg_list.add_system_message("[dim]Agent mode OFF — back to chat mode.[/dim]")
+                header.update_status(work_mode=state.work_mode)
             return
 
         elif cmd == "tokens":

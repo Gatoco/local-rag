@@ -21,7 +21,7 @@ from typing import Any
 
 from llama_cpp import Llama
 
-from src.domain.ports.llm_port import LLMPort
+
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +38,7 @@ class LlamaCppModelLoadError(Exception):
     pass
 
 
-class LlamaCppLLMAdapter(LLMPort):
+class LlamaCppLLMAdapter:
     """
     Adapter para ejecutar LLMs locales usando llama.cpp directamente.
     """

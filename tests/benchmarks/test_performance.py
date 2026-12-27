@@ -302,7 +302,7 @@ class TestAPIPerformance:
         from src.infrastructure.entrypoints.fastapi_adapter import create_app
         from fastapi.testclient import TestClient
 
-        app = create_app(mock_service, enable_auth=False)
+        app = create_app(mock_service)
         client = TestClient(app)
 
         def health_check():
@@ -327,7 +327,7 @@ class TestAPIPerformance:
         from src.infrastructure.entrypoints.fastapi_adapter import create_app
         from fastapi.testclient import TestClient
 
-        app = create_app(mock_service, enable_auth=False)
+        app = create_app(mock_service)
         client = TestClient(app)
         
         def query():

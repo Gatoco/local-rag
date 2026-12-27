@@ -1,0 +1,802 @@
+/* Textual CSS for Local-RAG Chat TUI - Fixed for Textual v0.8+ */
+
+/* ==================== SCREEN ==================== */
+
+ChatScreen {
+    background: #1e1e2e;
+    color: #cdd6f4;
+}
+
+#main-container {
+    width: 100%;
+    height: 100%;
+    layout: horizontal;
+}
+
+/* ==================== HEADER ==================== */
+
+HeaderWidget {
+    dock: top;
+    height: 3;
+    background: #181825;
+    border-bottom: solid #313244;
+    padding: 0 1;
+}
+
+#header-content {
+    width: 100%;
+    height: 100%;
+}
+
+#logo {
+    color: #cdd6f4;
+    text-style: bold;
+}
+
+.mode-badge {
+    padding: 0 1;
+    height: 100%;
+}
+
+#mode-local {
+    color: #a6e3a1;
+    text-style: bold;
+}
+
+#mode-cloud {
+    color: #89dceb;
+    text-style: bold;
+}
+
+#rag-on {
+    color: #a6e3a1;
+}
+
+#rag-off {
+    color: #f9e2af;
+}
+
+#provider-info {
+    color: #cdd6f4;
+}
+
+#docs-count {
+    color: #f9e2af;
+}
+
+/* ==================== MESSAGE LIST ==================== */
+
+#message-list {
+    width: 1fr;
+    height: 100%;
+    padding: 1 2;
+    overflow-y: auto;
+    scrollbar-size: 1 1;
+    scrollbar-background: #181825;
+    scrollbar-color: #45475a;
+}
+
+/* ==================== CHANGES PANEL ==================== */
+
+#changes-panel {
+    width: 15%;
+    max-width: 20;
+    min-width: 12;
+    height: 100%;
+    background: #11111b;
+    border-left: solid #313244;
+    padding: 1;
+    overflow-y: auto;
+    scrollbar-size: 1 1;
+    scrollbar-background: #181825;
+    scrollbar-color: #45475a;
+}
+
+/* ==================== LOG PANEL ==================== */
+
+#log-panel {
+    display: none;
+    width: 35%;
+    height: 100%;
+    background: #11111b;
+    border-left: solid #313244;
+    padding: 1;
+    overflow-y: auto;
+}
+
+#log-panel.visible {
+    display: block;
+}
+
+#log-panel LogEntry {
+    width: 100%;
+    height: auto;
+    margin-bottom: 0;
+    padding: 0 0;
+}
+
+.message-user {
+    width: 100%;
+    height: auto;
+    margin-bottom: 1;
+    padding: 0;
+}
+
+.message-assistant {
+    width: 100%;
+    height: auto;
+    margin-bottom: 1;
+    padding: 0;
+}
+
+.message-system {
+    width: 100%;
+    height: auto;
+    margin-bottom: 1;
+    padding: 0;
+    color: #f9e2af;
+}
+
+.user-prompt {
+    color: #89dceb;
+    text-style: bold;
+}
+
+.user-content {
+    color: #cdd6f4;
+    padding-left: 2;
+}
+
+.sources {
+    color: #6c7086;
+}
+
+.timestamp {
+    color: #6c7086;
+}
+
+/* ==================== CODE BLOCKS ==================== */
+
+.code-block {
+    background: #11111b;
+    border: solid #45475a;
+    padding: 1 2;
+}
+
+.code-block:hover {
+    border: solid #89dceb;
+}
+
+.code-header {
+    color: #6c7086;
+    background: #181825;
+    padding: 0 1;
+}
+
+.code-content {
+    color: #cdd6f4;
+}
+
+/* ==================== INPUT AREA ==================== */
+
+#input-area {
+    dock: bottom;
+    width: 100%;
+    height: 3;
+    background: #181825;
+    border-top: solid #313244;
+    padding: 0 1;
+    margin-bottom: 2;
+    color: #cdd6f4;
+}
+
+#input-area:focus {
+    border: solid #89dceb;
+}
+
+#input-hint {
+    color: #6c7086;
+}
+
+/* ==================== FOOTER ==================== */
+
+FooterWidget {
+    dock: bottom;
+    height: 1;
+    background: #181825;
+    color: #6c7086;
+    padding: 0 1;
+}
+
+.footer-hint {
+    color: #6c7086;
+}
+
+/* ==================== LOADING ==================== */
+
+#loading-indicator {
+    width: 100%;
+    height: 1;
+    color: #89dceb;
+    padding: 0 0;
+}
+
+.loading-dots {
+    color: #89dceb;
+}
+
+/* ==================== HELP MODAL ==================== */
+
+HelpModal {
+    background: #1e1e2e;
+    border: solid #89dceb;
+    padding: 0;
+}
+
+#help-title {
+    color: #89dceb;
+    text-style: bold;
+    align: center top;
+    padding: 1 0;
+}
+
+#help-content {
+    padding: 1 2;
+    color: #cdd6f4;
+}
+
+.help-section {
+    color: #f9e2af;
+    text-style: bold;
+}
+
+.help-command {
+    color: #a6e3a1;
+}
+
+.help-desc {
+    color: #cdd6f4;
+}
+
+/* ==================== PROVIDER PALETTE ==================== */
+
+ProviderPalette {
+    align: center middle;
+}
+
+#palette-container {
+    width: 60;
+    height: auto;
+    background: #181825;
+    border: thick #89dceb;
+    padding: 1 2;
+}
+
+#palette-title {
+    width: 100%;
+    content-align: center middle;
+    text-style: bold;
+    color: #89dceb;
+    margin-bottom: 1;
+}
+
+#palette-list {
+    width: 100%;
+    height: auto;
+    color: #cdd6f4;
+    margin-bottom: 1;
+}
+
+#api-label {
+    width: 100%;
+    color: #f9e2af;
+    text-style: bold;
+    margin-top: 1;
+}
+
+#api-input {
+    width: 100%;
+    margin-bottom: 1;
+}
+
+#button-row {
+    width: 100%;
+    height: auto;
+    align: center middle;
+}
+
+#button-row Button {
+    margin: 0 1;
+}
+
+/* ==================== DARK THEME (default - Catppuccin Mocha) ==================== */
+
+Screen.dark ChatScreen {
+    background: #1e1e2e;
+    color: #cdd6f4;
+}
+
+Screen.dark #header,
+Screen.dark HeaderWidget {
+    background: #181825;
+    border-bottom: solid #313244;
+    color: #cdd6f4;
+}
+
+Screen.dark #input-container {
+    background: #181825;
+    border-top: solid #313244;
+}
+
+Screen.dark #footer,
+Screen.dark FooterWidget {
+    background: #11111b;
+    color: #6c7086;
+}
+
+Screen.dark #message-list,
+Screen.dark MessageList {
+    background: #1e1e2e;
+}
+
+Screen.dark .message-user {
+    background: #313244;
+    color: #cdd6f4;
+    border-left: thick #89b4fa;
+}
+
+Screen.dark .message-assistant {
+    background: #1e1e2e;
+    color: #cdd6f4;
+    border-left: thick #a6e3a1;
+}
+
+Screen.dark .message-system {
+    background: #181825;
+    color: #6c7086;
+    text-style: italic;
+}
+
+Screen.dark .message-error {
+    background: #181825;
+    color: #f38ba8;
+    border-left: thick #f38ba8;
+}
+
+Screen.dark .user-prompt,
+Screen.dark #prompt {
+    color: #89b4fa;
+    text-style: bold;
+}
+
+Screen.dark #mode-local {
+    color: #a6e3a1;
+    text-style: bold;
+}
+
+Screen.dark #mode-cloud {
+    color: #89b4fa;
+    text-style: bold;
+}
+
+Screen.dark #rag-on {
+    color: #a6e3a1;
+    text-style: bold;
+}
+
+Screen.dark #rag-off {
+    color: #f9e2af;
+}
+
+Screen.dark .changes-panel {
+    background: #181825;
+    border-left: solid #313244;
+}
+
+Screen.dark .change-line-add {
+    color: #a6e3a1;
+    background: #1e3a2a;
+}
+
+Screen.dark .change-line-remove {
+    color: #f38ba8;
+    background: #3a1e1e;
+}
+
+/* ==================== LIGHT THEME (Catppuccin Latte) ==================== */
+
+Screen.light ChatScreen {
+    background: #eff1f5;
+    color: #4c4f69;
+}
+
+Screen.light #header,
+Screen.light HeaderWidget {
+    background: #dce0e8;
+    border-bottom: solid #bcc0cc;
+    color: #4c4f69;
+}
+
+Screen.light #input-container {
+    background: #dce0e8;
+    border-top: solid #bcc0cc;
+}
+
+Screen.light #footer,
+Screen.light FooterWidget {
+    background: #ccd0da;
+    color: #6c6f85;
+}
+
+Screen.light #message-list,
+Screen.light MessageList {
+    background: #eff1f5;
+}
+
+Screen.light .message-user {
+    background: #ccd0da;
+    color: #4c4f69;
+    border-left: thick #1e66f5;
+}
+
+Screen.light .message-assistant {
+    background: #eff1f5;
+    color: #4c4f69;
+    border-left: thick #40a02b;
+}
+
+Screen.light .message-system {
+    background: #e6e9ef;
+    color: #7c7f93;
+    text-style: italic;
+}
+
+Screen.light .message-error {
+    background: #e6e9ef;
+    color: #d20f39;
+    border-left: thick #d20f39;
+}
+
+Screen.light .user-prompt,
+Screen.light #prompt {
+    color: #1e66f5;
+    text-style: bold;
+}
+
+Screen.light #mode-local {
+    color: #40a02b;
+    text-style: bold;
+}
+
+Screen.light #mode-cloud {
+    color: #1e66f5;
+    text-style: bold;
+}
+
+Screen.light #rag-on {
+    color: #40a02b;
+    text-style: bold;
+}
+
+Screen.light #rag-off {
+    color: #df8e1d;
+}
+
+Screen.light .changes-panel {
+    background: #e6e9ef;
+    border-left: solid #bcc0cc;
+}
+
+Screen.light .change-line-add {
+    color: #40a02b;
+    background: #d2e9d0;
+}
+
+Screen.light .change-line-remove {
+    color: #d20f39;
+    background: #f0d2d8;
+}
+
+/* ==================== MINIMAL THEME (Monochrome) ==================== */
+
+Screen.minimal ChatScreen {
+    background: #000000;
+    color: #e0e0e0;
+}
+
+Screen.minimal #header,
+Screen.minimal HeaderWidget {
+    background: #0a0a0a;
+    border-bottom: solid #2a2a2a;
+    color: #e0e0e0;
+}
+
+Screen.minimal #input-container {
+    background: #0a0a0a;
+    border-top: solid #2a2a2a;
+}
+
+Screen.minimal #footer,
+Screen.minimal FooterWidget {
+    background: #0a0a0a;
+    color: #707070;
+}
+
+Screen.minimal #message-list,
+Screen.minimal MessageList {
+    background: #000000;
+}
+
+Screen.minimal .message-user {
+    background: #1a1a1a;
+    color: #ffffff;
+    border-left: thick #00ff00;
+}
+
+Screen.minimal .message-assistant {
+    background: #000000;
+    color: #e0e0e0;
+    border-left: thick #00ffff;
+}
+
+Screen.minimal .message-system {
+    background: #0a0a0a;
+    color: #707070;
+    text-style: italic;
+}
+
+Screen.minimal .message-error {
+    background: #0a0a0a;
+    color: #ff5555;
+    border-left: thick #ff5555;
+}
+
+Screen.minimal .user-prompt,
+Screen.minimal #prompt {
+    color: #00ff00;
+    text-style: bold;
+}
+
+Screen.minimal #mode-local {
+    color: #00ff00;
+    text-style: bold;
+}
+
+Screen.minimal #mode-cloud {
+    color: #00ffff;
+    text-style: bold;
+}
+
+Screen.minimal #rag-on {
+    color: #00ff00;
+    text-style: bold;
+}
+
+Screen.minimal #rag-off {
+    color: #ffff00;
+}
+
+Screen.minimal .changes-panel {
+    background: #0a0a0a;
+    border-left: solid #2a2a2a;
+}
+
+Screen.minimal .change-line-add {
+    color: #00ff00;
+    background: #001a00;
+}
+
+Screen.minimal .change-line-remove {
+    color: #ff5555;
+    background: #1a0000;
+}
+
+/* ==================== NORD THEME (cool blues) ==================== */
+
+Screen.nord ChatScreen {
+    background: #2e3440;
+    color: #eceff4;
+}
+
+Screen.nord #header,
+Screen.nord HeaderWidget {
+    background: #3b4252;
+    border-bottom: solid #434c5e;
+    color: #eceff4;
+}
+
+Screen.nord #input-container {
+    background: #3b4252;
+    border-top: solid #434c5e;
+}
+
+Screen.nord #footer,
+Screen.nord FooterWidget {
+    background: #2e3440;
+    color: #81a1c1;
+}
+
+Screen.nord #message-list,
+Screen.nord MessageList {
+    background: #2e3440;
+}
+
+Screen.nord .message-user {
+    background: #434c5e;
+    color: #eceff4;
+    border-left: thick #88c0d0;
+}
+
+Screen.nord .message-assistant {
+    background: #2e3440;
+    color: #eceff4;
+    border-left: thick #a3be8c;
+}
+
+Screen.nord .message-system {
+    background: #3b4252;
+    color: #81a1c1;
+    text-style: italic;
+}
+
+Screen.nord .message-error {
+    background: #3b4252;
+    color: #bf616a;
+    border-left: thick #bf616a;
+}
+
+Screen.nord .user-prompt,
+Screen.nord #prompt {
+    color: #88c0d0;
+    text-style: bold;
+}
+
+Screen.nord #mode-local {
+    color: #a3be8c;
+    text-style: bold;
+}
+
+Screen.nord #mode-cloud {
+    color: #88c0d0;
+    text-style: bold;
+}
+
+Screen.nord #rag-on {
+    color: #a3be8c;
+    text-style: bold;
+}
+
+Screen.nord #rag-off {
+    color: #ebcb8b;
+}
+
+Screen.nord .changes-panel {
+    background: #3b4252;
+    border-left: solid #434c5e;
+}
+
+Screen.nord .change-line-add {
+    color: #a3be8c;
+    background: #3b4a3e;
+}
+
+Screen.nord .change-line-remove {
+    color: #bf616a;
+    background: #4a3b3e;
+}
+
+/* ==================== DRACULA THEME (purple) ==================== */
+
+Screen.dracula ChatScreen {
+    background: #282a36;
+    color: #f8f8f2;
+}
+
+Screen.dracula #header,
+Screen.dracula HeaderWidget {
+    background: #21222c;
+    border-bottom: solid #44475a;
+    color: #f8f8f2;
+}
+
+Screen.dracula #input-container {
+    background: #21222c;
+    border-top: solid #44475a;
+}
+
+Screen.dracula #footer,
+Screen.dracula FooterWidget {
+    background: #21222c;
+    color: #6272a4;
+}
+
+Screen.dracula #message-list,
+Screen.dracula MessageList {
+    background: #282a36;
+}
+
+Screen.dracula .message-user {
+    background: #44475a;
+    color: #f8f8f2;
+    border-left: thick #8be9fd;
+}
+
+Screen.dracula .message-assistant {
+    background: #282a36;
+    color: #f8f8f2;
+    border-left: thick #50fa7b;
+}
+
+Screen.dracula .message-system {
+    background: #21222c;
+    color: #6272a4;
+    text-style: italic;
+}
+
+Screen.dracula .message-error {
+    background: #21222c;
+    color: #ff5555;
+    border-left: thick #ff5555;
+}
+
+Screen.dracula .user-prompt,
+Screen.dracula #prompt {
+    color: #8be9fd;
+    text-style: bold;
+}
+
+Screen.dracula #mode-local {
+    color: #50fa7b;
+    text-style: bold;
+}
+
+Screen.dracula #mode-cloud {
+    color: #8be9fd;
+    text-style: bold;
+}
+
+Screen.dracula #rag-on {
+    color: #50fa7b;
+    text-style: bold;
+}
+
+Screen.dracula #rag-off {
+    color: #f1fa8c;
+}
+
+Screen.dracula .changes-panel {
+    background: #21222c;
+    border-left: solid #44475a;
+}
+
+Screen.dracula .change-line-add {
+    color: #50fa7b;
+    background: #2a3d2a;
+}
+
+Screen.dracula .change-line-remove {
+    color: #ff5555;
+    background: #3d2a2a;
+}
+
+/* ==================== UTILITIES ==================== */
+
+.success {
+    color: #a6e3a1;
+}
+
+.error {
+    color: #f38ba8;
+}
+
+.warning {
+    color: #f9e2af;
+}
+
+.info {
+    color: #89dceb;
+}
+
+.dim {
+    color: #6c7086;
+}

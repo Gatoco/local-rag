@@ -6,7 +6,7 @@
 import sys
 import os
 from dotenv import load_dotenv
-from colorama import Fore, Style, init
+from rich.console import Console
 
 # Añadir el directorio 'src' al path de Python para permitir importaciones relativas
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), 'src')))
@@ -24,23 +24,27 @@ from src.infrastructure.adapters.langchain_loader_adapter import LangChainLoader
 from src.infrastructure.adapters.langchain_rag_adapter import LangChainRAGAdapter
 from src.application.services.rag_service import RAGService
 from src.infrastructure.entrypoints.cli_adapter import CLIAdapter
-from src.infrastructure.utils.dependency_validator import DependencyValidator, validate_gguf_model
+from src.infrastructure.entrypoints.cli_adapter import CLIAdapter
 
-# Inicializar colores para la terminal
-init(autoreset=True)
+console = Console()
 
 def main():
     load_dotenv()
 
-    print(f"{Fore.CYAN}{Style.BRIGHT}=== SISTEMA RAG LOCAL (llama.cpp) ==={Style.RESET_ALL}")
+    console.print("[bold cyan]=== SISTEMA RAG LOCAL (llama.cpp) ===[/]")
     logger.info("Iniciando sistema RAG...")
 
     # --- 0. Validación de dependencias ---
     logger.debug("Validando dependencias...")
-    validator = DependencyValidator()
-    if not validator.validate_all():
-        print(f"{Fore.RED}[!] Error: Faltan dependencias. Ejecuta: {validator.get_install_command()}{Style.RESET_ALL}")
-        logger.error("Validación de dependencias fallida")
+    missing = []
+    for mod in ("langchain", "chromadb", "llama_cpp"):
+        try:
+            __import__(mod.replace("_", ""))
+        except ImportError:
+            missing.append(mod)
+    if missing:
+        console.print(f"[red][!] Error: Faltan dependencias: {', '.join(missing)}[/]")
+        logger.error(f"Validación de dependencias fallida: {missing}")
         return
 
     # --- 1. Configuración ---
@@ -57,49 +61,63 @@ def main():
     logger.info(f"Configuración: model={model_path}, ctx={n_ctx}, gpu_layers={n_gpu_layers}")
 
     # --- 2. Validación de dependencias ---
-    print(f"{Fore.YELLOW}[*] Cargando motores de IA locales...")
+    console.print("[yellow][*] Cargando motores de IA locales...[/]")
 
     # Validar modelo GGUF
     if not os.path.exists(model_path):
-        print(f"{Fore.RED}[!] CRÍTICO: Modelo GGUF no encontrado en: {model_path}")
-        print(f"{Fore.YELLOW}    Descarga un modelo:")
-        print(f"    python download_model.py")
-        print(f"    ")
-        print(f"    O manualmente:")
-        print(f"    wget -O {model_path} \\")
-        print(f"      https://huggingface.co/TheBloke/Mistral-7B-Instruct-v0.3-GGUF/resolve/main/mistral-7b-instruct-v0.3.Q4_K_M.gguf")
+        console.print(f"[red][!] CRÍTICO: Modelo GGUF no encontrado en: {model_path}[/]")
+        console.print("[yellow]    Descarga un modelo:[/]")
+        console.print("    python download_model.py")
+        console.print("    ")
+        console.print("    O manualmente:")
+        console.print(f"    wget -O {model_path} \\")
+        console.print("      https://huggingface.co/TheBloke/Mistral-7B-Instruct-v0.3-GGUF/resolve/main/mistral-7b-instruct-v0.3.Q4_K_M.gguf")
         logger.error(f"Modelo no encontrado: {model_path}")
         return
 
     # Validar modelo GGUF (header y tamaño)
-    model_info = validate_gguf_model(model_path)
-    if not model_info['valid_header']:
-        print(f"{Fore.RED}[!] ERROR: El modelo parece corrupto (header inválido){Style.RESET_ALL}")
-        logger.error(f"Modelo corrupto: {model_path}")
-        return
-    if not model_info['valid_size']:
-        print(f"{Fore.RED}[!] ERROR: El modelo es demasiado pequeño (< 100MB){Style.RESET_ALL}")
-        logger.error(f"Modelo incompleto: {model_info['size_mb']:.1f} MB")
+    if not os.path.exists(model_path):
+        console.print(f"[red][!] CRÍTICO: Modelo GGUF no encontrado en: {model_path}[/]")
+        console.print("[yellow]    Descarga un modelo:[/]")
+        console.print("    python download_model.py")
+        console.print("    ")
+        console.print("    O manualmente:")
+        console.print(f"    wget -O {model_path} \\")
+        console.print("      https://huggingface.co/TheBloke/Mistral-7B-Instruct-v0.3-GGUF/resolve/main/mistral-7b-instruct-v0.3.Q4_K_M.gguf")
+        logger.error(f"Modelo no encontrado: {model_path}")
         return
 
-    logger.info(f"Modelo validado: {model_info['size_mb']:.1f} MB")
+    # Validar modelo GGUF (header y tamaño)
+    size_mb = os.path.getsize(model_path) / (1024 * 1024)
+    if size_mb < 100:
+        console.print(f"[red][!] ERROR: El modelo es demasiado pequeño ({size_mb:.1f} MB < 100 MB)[/]")
+        logger.error(f"Modelo incompleto: {size_mb:.1f} MB")
+        return
+    with open(model_path, "rb") as f:
+        header = f.read(4)
+    if header != b"GGUF":
+        console.print("[red][!] ERROR: El modelo parece corrupto (header inválido)[/]")
+        logger.error(f"Modelo corrupto: {model_path}")
+        return
+
+    logger.info(f"Modelo validado: {size_mb:.1f} MB")
     
     # --- 3. Inicialización de Infraestructura (Adaptadores) ---
     try:
-        print(f"{Fore.YELLOW}    → Cargando embeddings (primera ejecución: ~1 min)...")
+        console.print("[yellow]    → Cargando embeddings (primera ejecución: ~1 min)...[/]")
         logger.debug("Cargando embeddings...")
         embedding_adapter = HFEmbeddingAdapter(model_name=embedding_model)
-        print(f"{Fore.GREEN}    ✓ Embeddings listo.")
+        console.print("[green]    ✓ Embeddings listo.[/]")
         logger.info("Embeddings cargados: %s", embedding_model)
     except Exception as e:
-        print(f"{Fore.RED}[!] Error al cargar embeddings: {e}{Style.RESET_ALL}")
+        console.print(f"[red][!] Error al cargar embeddings: {e}[/]")
         logger.error("Error en embeddings: %s", e, exc_info=True)
         return
 
     try:
         model_name = os.path.basename(model_path)
         gpu_info = f"(GPU: {n_gpu_layers} capas)" if n_gpu_layers > 0 else "(CPU)"
-        print(f"{Fore.YELLOW}    → Inicializando LLM llama.cpp {model_name} {gpu_info}...")
+        console.print(f"[yellow]    → Inicializando LLM llama.cpp {model_name} {gpu_info}...[/]")
         logger.debug("Cargando LLM: %s, ctx=%d, gpu_layers=%d", model_path, n_ctx, n_gpu_layers)
         llm_adapter = LlamaCppLLMAdapter(
             model_path=model_path,
@@ -107,10 +125,10 @@ def main():
             n_gpu_layers=n_gpu_layers,
             verbose=False,
         )
-        print(f"{Fore.GREEN}    ✓ LLM listo.")
+        console.print("[green]    ✓ LLM listo.[/]")
         logger.info("LLM cargado: %s", model_name)
     except Exception as e:
-        print(f"{Fore.RED}[!] Error al inicializar LLM: {e}{Style.RESET_ALL}")
+        console.print(f"[red][!] Error al inicializar LLM: {e}[/]")
         logger.error("Error en LLM: %s", e, exc_info=True)
         return
 
@@ -118,15 +136,15 @@ def main():
 
     # Cargar ChromaDB
     try:
-        print(f"{Fore.YELLOW}    → Inicializando base de datos vectorial (Chroma)...")
+        console.print("[yellow]    → Inicializando base de datos vectorial (Chroma)...[/]")
         doc_store_adapter = ChromaDBAdapter(
             embedding_port=embedding_adapter,
             persist_directory=chroma_db_path
         )
-        print(f"{Fore.GREEN}    ✓ ChromaDB listo.")
+        console.print("[green]    ✓ ChromaDB listo.[/]")
         logger.info("ChromaDB inicializado: %s", chroma_db_path)
     except Exception as e:
-        print(f"{Fore.RED}[!] Error al inicializar ChromaDB: {e}{Style.RESET_ALL}")
+        console.print(f"[red][!] Error al inicializar ChromaDB: {e}[/]")
         logger.error("Error en ChromaDB: %s", e, exc_info=True)
         return
 
@@ -137,7 +155,7 @@ def main():
             with open(prompt_template_path, 'r', encoding='utf-8') as f:
                 prompt_template = f.read()
             logger.info(f"Prompt template cargado desde: {prompt_template_path}")
-            print(f"{Fore.GREEN}    ✓ Prompt template cargado desde archivo.")
+            console.print("[green]    ✓ Prompt template cargado desde archivo.[/]")
         else:
             # Fallback a prompt por defecto
             prompt_template = """
@@ -158,10 +176,10 @@ PREGUNTA DEL USUARIO: {input}
 RESPUESTA TÉCNICA:
 """
             logger.warning(f"Prompt template no encontrado en {prompt_template_path}, usando default")
-            print(f"{Fore.YELLOW}    ⚠ Prompt template no encontrado, usando default.")
+            console.print("[yellow]    ⚠ Prompt template no encontrado, usando default.[/]")
     except Exception as e:
         logger.error(f"Error cargando prompt template: {e}")
-        print(f"{Fore.YELLOW}    ⚠ Error cargando prompt template, usando default.")
+        console.print("[yellow]    ⚠ Error cargando prompt template, usando default.[/]")
         prompt_template = """
 Eres un Ingeniero de IA especializado en sistemas RAG locales. Tu misión es responder preguntas
 utilizando ÚNICAMENTE el contexto proporcionado a continuación de forma técnica, clara y precisa.
@@ -190,7 +208,7 @@ RESPUESTA TÉCNICA:
         )
         logger.info("LangChainRAGAdapter creado exitosamente")
     except Exception as e:
-        print(f"{Fore.RED}[!] Error al crear LangChainRAGAdapter: {e}{Style.RESET_ALL}")
+        console.print(f"[red][!] Error al crear LangChainRAGAdapter: {e}[/]")
         logger.error("Error en LangChainRAGAdapter: %s", e, exc_info=True)
         return
 
@@ -201,27 +219,27 @@ RESPUESTA TÉCNICA:
             loader_adapter=loader_adapter,
             top_k=top_k
         )
-        print(f"{Fore.GREEN}[+] SISTEMA RAG OPERATIVO. Modelo: {model_name}{Style.RESET_ALL}")
+        console.print(f"[green][+] SISTEMA RAG OPERATIVO. Modelo: {model_name}[/]")
         logger.info("RAGService inicializado")
     except Exception as e:
-        print(f"{Fore.RED}[!] Error al inicializar RAGService: {e}{Style.RESET_ALL}")
+        console.print(f"[red][!] Error al inicializar RAGService: {e}[/]")
         logger.error("Error en RAGService: %s", e, exc_info=True)
         return
 
     # --- 4. Ingesta inicial opcional ---
     if os.path.isdir(default_docs_path) and os.listdir(default_docs_path):
-        print(f"{Fore.YELLOW}[*] Ingesta inicial desde: {default_docs_path}")
+        console.print(f"[yellow][*] Ingesta inicial desde: {default_docs_path}[/]")
         try:
             rag_service.ingest_directory(default_docs_path)
-            print(f"{Fore.GREEN}[+] Ingesta completada.")
+            console.print("[green][+] Ingesta completada.[/]")
         except Exception as exc:
-            print(f"{Fore.RED}[!] La ingesta inicial falló: {exc}")
+            console.print(f"[red][!] La ingesta inicial falló: {exc}[/]")
     else:
-        print(f"{Fore.YELLOW}[*] No hay documentos en {default_docs_path}.")
-        print(f"{Fore.WHITE}    Puedes cargarlos con: ingest-dir <ruta>{Style.RESET_ALL}")
+        console.print(f"[yellow][*] No hay documentos en {default_docs_path}.[/]")
+        console.print("[white]    Puedes cargarlos con: ingest-dir <ruta>[/]")
 
     # --- 5. CLI Interactiva ---
-    print(f"\n{Fore.CYAN}{Style.BRIGHT}--- CLI RAG INTERACTIVA ---{Style.RESET_ALL}")
+    console.print("\n[bold cyan]--- CLI RAG INTERACTIVA ---[/]")
     cli = CLIAdapter(rag_service)
     cli.run()
 

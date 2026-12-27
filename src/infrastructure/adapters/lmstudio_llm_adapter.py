@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 
-from src.domain.ports.llm_port import LLMPort
+
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +28,7 @@ class LMStudioConnectionError(Exception):
     pass
 
 
-class LMStudioLLMAdapter(LLMPort):
+class LMStudioLLMAdapter:
     """
     Adapter para LM Studio.
 

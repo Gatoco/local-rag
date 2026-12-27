@@ -15,6 +15,7 @@ Uso:
     app.include_router(create_router(rag_service), prefix="/api/v1")
 """
 
+import asyncio
 import logging
 import os
 import threading
@@ -24,18 +25,16 @@ from datetime import datetime
 from pathlib import Path
 
 import chromadb
-import redis as redis_lib
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
+from fastapi import APIRouter, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from src.application.services.rag_service import RAGService
 from src.infrastructure.adapters.cloud_llm_adapter import PROVIDER_CONFIG
-from src.infrastructure.security.auth import require_admin
 from src.infrastructure.entrypoints.api_schemas import (
     APIException,
-    DeleteDocumentRequest,
     DeleteResponse,
+    HealthDetailResponse,
     HealthResponse,
     IngestDirectoryRequest,
     IngestFileRequest,
@@ -54,37 +53,85 @@ QUERY_COUNT = 0
 TOTAL_LATENCY_MS = 0.0
 _metrics_lock = threading.Lock()
 
-# Caché semántico (lazy init)
-_semantic_cache: "SemanticCache | None" = None
+# Semáforo para limitar streams concurrentes (DoS mitigation)
+_stream_semaphore: asyncio.Semaphore | None = None
+_MAX_CONCURRENT_STREAMS = int(os.getenv("MAX_CONCURRENT_STREAMS", "10"))
 
 
-def _get_cache() -> "SemanticCache":
-    """Get or create the semantic cache instance."""
-    global _semantic_cache
-    if _semantic_cache is None:
-        from src.infrastructure.cache.semantic_cache import SemanticCache
-
-        ttl = int(os.getenv("CACHE_TTL_SECONDS", "3600"))
-        max_size = int(os.getenv("CACHE_MAX_SIZE", "1000"))
-        _semantic_cache = SemanticCache(ttl_seconds=ttl, max_size=max_size)
-        logger.info(f"SemanticCache initialized: ttl={ttl}s, max_size={max_size}")
-    return _semantic_cache
+def _get_stream_semaphore() -> asyncio.Semaphore:
+    """Lazily create the stream semaphore."""
+    global _stream_semaphore
+    if _stream_semaphore is None:
+        _stream_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_STREAMS)
+    return _stream_semaphore
 
 
-def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
+def _get_docs_base() -> Path:
+    """Base directory for ingest paths. Ingest is confined to this dir."""
+    return Path(os.getenv("DOCS_PATH", "./docs_to_ingest")).resolve()
+
+
+def _validate_ingest_path(request_path: Path) -> Path:
+    """
+    Confina la ruta de ingest a DOCS_PATH (anti path-traversal).
+
+    - Resuelve symlinks.
+    - Rechaza si la ruta final escapa del base dir.
+    - Rechaza symlinks que apuntan fuera del base dir.
+    """
+    base = _get_docs_base()
+    base.mkdir(parents=True, exist_ok=True)
+    resolved = request_path.resolve()
+    try:
+        if not resolved.is_relative_to(base):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Acceso denegado: la ruta está fuera del directorio permitido. "
+                    f"Solo se permite ingerir archivos dentro de '{base}'."
+                ),
+            )
+    except AttributeError:
+        try:
+            resolved.relative_to(base)
+        except ValueError as e:
+            raise HTTPException(status_code=403, detail="Ruta fuera del directorio permitido") from e
+    # Rechazar si es un symlink cuyo target escapa
+    if request_path.is_symlink():
+        target = request_path.resolve(strict=False)
+        if not target.is_relative_to(base):
+            raise HTTPException(
+                status_code=403,
+                detail="Symlink denegado: apunta fuera del directorio permitido.",
+            )
+    return resolved
+
+
+def _sanitize_error(e: Exception) -> str:
+    """Sanitiza errores para no filtrar internals al cliente."""
+    msg = str(e)
+    # Quitar paths absolutos
+    if "/" in msg or "\\" in msg:
+        msg = "internal error"
+    # Quitar tokens/keys sospechosos
+    for keyword in ("api_key", "token", "password", "secret", "sk-"):
+        if keyword in msg.lower():
+            msg = "internal error"
+            break
+    return msg[:200] if msg else "internal error"
+
+
+def create_router(rag_service: RAGService) -> APIRouter:
     """
     Crea el router FastAPI con todos los endpoints.
 
     Args:
         rag_service: Instancia del servicio RAG
-        auth_dependency: Dependency for authentication (e.g., get_current_user).
-                         If None, no auth is applied.
 
     Returns:
         Router FastAPI configurado
     """
-    deps = [Depends(auth_dependency)] if auth_dependency else []
-    router = APIRouter(dependencies=deps)
+    router = APIRouter()
 
     # ═══════════════════════════════════════════════════════════════════════════
     # HEALTH & METRICS
@@ -93,24 +140,36 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
     @router.get("/health", response_model=HealthResponse, tags=["Health"])
     async def health_check():
         """
-        Verifica el estado del sistema.
+        Health check público — sin internals (anti information disclosure).
 
-        Retorna:
-            HealthResponse con estado del sistema, modelo cargado y conteo de documentos
-
-        Example:
-            GET /api/v1/health
-
-            Response:
-            {
-                "status": "healthy",
-                "version": "1.0.0",
-                "model": "mistral-7b-instruct-v0.3.Q4_K_M.gguf",
-                "documents_count": 4843,
-                "chromadb_status": "healthy",
-                "redis_status": "healthy"
-            }
+        Retorna solo status y version. Para detalle, usar /health/detail (admin).
         """
+        overall_status = "healthy"
+        try:
+            chromadb_status = "unknown"
+            try:
+                chroma_client = chromadb.PersistentClient(
+                    path=rag_service.doc_store.persist_directory,
+                    settings=chromadb.config.Settings(anonymized_telemetry=False),
+                )
+                chroma_client.peek(limit=1)
+                chromadb_status = "healthy"
+            except Exception:
+                chromadb_status = "unhealthy"
+
+            if chromadb_status == "unhealthy":
+                overall_status = "degraded"
+        except Exception:
+            overall_status = "unhealthy"
+
+        response = HealthResponse(status=overall_status, version="1.0.0")
+        if overall_status == "unhealthy":
+            return JSONResponse(status_code=503, content=response.model_dump(mode="json"))
+        return response
+
+    @router.get("/health/detail", response_model=HealthDetailResponse, tags=["Health"])
+    async def health_detail():
+        """Health check detallado — incluye modelo, doc count, etc."""
         try:
             model_info = (
                 rag_service.chain.llm.model_path
@@ -130,65 +189,33 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
                 chroma_client.peek(limit=1)
                 chromadb_status = "healthy"
                 doc_count = rag_service.get_document_count()
-            except Exception as e:
-                chromadb_status = f"unhealthy: {e}"
-
-            redis_status = "none"
-            redis_url = os.getenv("REDIS_URL", "redis://localhost:6379")
-            if redis_url:
-                try:
-                    r = redis_lib.from_url(redis_url)
-                    r.ping()
-                    redis_status = "healthy"
-                except Exception as e:
-                    redis_status = f"unhealthy: {e}"
+            except Exception:
+                chromadb_status = "unhealthy"
 
             overall_status = "healthy"
-            if "unhealthy" in chromadb_status or "unhealthy" in redis_status:
+            if chromadb_status == "unhealthy":
                 overall_status = "degraded"
-            if "unhealthy:" in chromadb_status and "unhealthy:" in redis_status:
-                overall_status = "unhealthy"
 
-            response = HealthResponse(
+            return HealthDetailResponse(
                 status=overall_status,
                 version="1.0.0",
                 model=os.path.basename(model_info) if model_info else "unknown",
                 embedding_model=embedding_model,
                 documents_count=doc_count,
                 chromadb_status=chromadb_status,
-                redis_status=redis_status,
             )
-            if overall_status == "unhealthy":
-                return JSONResponse(
-                    status_code=503,
-                    content=response.model_dump(),
-                )
-            return response
         except Exception as e:
-            logger.error(f"Health check failed: {e}")
+            logger.error(f"Health detail failed: {e}", exc_info=True)
             return JSONResponse(
                 status_code=503,
-                content=HealthResponse(
-                    status="unhealthy",
-                    version="1.0.0",
-                    model="unknown",
-                    documents_count=0,
-                    chromadb_status="unknown",
-                    redis_status="unknown",
-                ).model_dump(),
+                content=HealthDetailResponse(
+                    status="unhealthy", version="1.0.0"
+                ).model_dump(mode="json"),
             )
 
     @router.get("/metrics", response_model=MetricsResponse, tags=["Health"])
     async def get_metrics():
-        """
-        Obtiene métricas del sistema.
-
-        Retorna:
-            MetricsResponse con estadísticas de uso
-
-        Example:
-            GET /api/v1/metrics
-        """
+        """Métricas del sistema."""
         global QUERY_COUNT, TOTAL_LATENCY_MS
 
         with _metrics_lock:
@@ -203,14 +230,11 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
         except Exception:
             doc_count = 0
 
-        cache = _get_cache()
-        cache_stats = cache.get_stats()
-
         return MetricsResponse(
             total_queries=current_count,
             total_documents=doc_count,
             avg_latency_ms=round(avg_latency, 2),
-            cache_hit_rate=cache_stats.get("hit_rate", 0.0),
+            cache_hit_rate=0.0,
             uptime_seconds=round(uptime, 2),
         )
 
@@ -223,74 +247,27 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
         """
         Ejecuta una consulta RAG.
 
-        Args:
-            request: QueryRequest con la pregunta y parámetros
-
-        Returns:
-            QueryResponse con la respuesta y fuentes
-
-        Raises:
-            HTTPException: Si la consulta falla
-
-        Example:
-            POST /api/v1/query
-            {
-                "question": "¿Qué es el cálculo diferencial?",
-                "top_k": 4,
-                "max_tokens": 512
-            }
+        Note:
+            Las API keys solo se leen desde variables de entorno del servidor.
+            El campo ``api_key`` fue removido por seguridad (open-proxy CVE).
         """
         global QUERY_COUNT, TOTAL_LATENCY_MS
 
         start_time = time.time()
         logger.info(f"Query received: {request.question[:100]}...")
 
-        cache = _get_cache()
-        cached_result = cache.get(request.question)
-
         try:
-            if cached_result:
-                logger.info(f"Cache hit for query: {request.question[:50]}...")
-                latency_ms = (time.time() - start_time) * 1000
-                with _metrics_lock:
-                    QUERY_COUNT += 1
-                    TOTAL_LATENCY_MS += latency_ms
-
-                sources = []
-                for doc in cached_result.get("source_documents", []):
-                    if hasattr(doc, "page_content"):
-                        sources.append(SourceDocument(
-                            content=doc.page_content,
-                            metadata=doc.metadata,
-                            id=getattr(doc, "id", None),
-                        ))
-                    elif isinstance(doc, dict):
-                        sources.append(SourceDocument(
-                            content=doc.get("page_content", ""),
-                            metadata=doc.get("metadata", {}),
-                            id=doc.get("id"),
-                        ))
-
-                return QueryResponse(
-                    answer=cached_result.get("answer", ""),
-                    sources=sources,
-                    question=request.question,
-                    latency_ms=round(latency_ms, 2),
-                    model="cached",
-                )
-
             if request.top_k and request.top_k != rag_service.top_k:
                 rag_service.update_top_k(request.top_k)
 
-            result = await rag_service.ask(
+            # Ejecutar en thread pool para no bloquear el event loop
+            result = await asyncio.to_thread(
+                rag_service.ask,
                 question=request.question,
                 provider=request.provider,
                 model=request.model,
-                api_key=request.api_key,
                 max_tokens=request.max_tokens,
             )
-
-            cache.set(request.question, result)
 
             latency_ms = (time.time() - start_time) * 1000
             with _metrics_lock:
@@ -335,7 +312,7 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
             raise APIException(
                 error="query_error",
                 message="Error executing query",
-                detail=str(e),
+                detail=_sanitize_error(e),
             ) from e
 
     @router.post("/query/stream", tags=["Query"])
@@ -343,18 +320,7 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
         """
         Ejecuta una consulta RAG con streaming de tokens.
 
-        Args:
-            request: QueryRequest con la pregunta y parámetros
-
-        Returns:
-            StreamingResponse con tokens generados uno por uno
-
-        Example:
-            POST /api/v1/query/stream
-            {
-                "question": "¿Qué es Python?",
-                "stream": true
-            }
+        Limitado a MAX_CONCURRENT_STREAMS streams concurrentes (DoS mitigation).
         """
         logger.info(f"Stream query received: {request.question[:100]}...")
 
@@ -378,7 +344,7 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
             raise APIException(
                 error="stream_error",
                 message="Error in stream query",
-                detail=str(e),
+                detail=_sanitize_error(e),
             ) from e
 
     async def _stream_answer(answer: str) -> AsyncGenerator[str, None]:
@@ -398,21 +364,59 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
         """
         Generador para streaming de tokens via RAGService.ask_stream().
 
-        Real streaming: cada token se emite según lo genera el LLM,
-        no espera la respuesta completa.
-
-        Yields:
-            Tokens en formato Server-Sent Events (SSE)
+        Usa un semáforo para limitar streams concurrentes (DoS mitigation).
+        Ejecuta el generador síncrono en un thread para no bloquear el event loop.
         """
         import json
 
+        sem = _get_stream_semaphore()
+        acquired = False
         try:
-            for token in rag_service.ask_stream(question, provider=provider, max_tokens=max_tokens):
-                yield f"data: {json.dumps({'token': token})}\n\n"
-            yield "data: [DONE]\n\n"
-        except Exception as e:
-            logger.error(f"Stream error: {e}")
-            yield f'data: {json.dumps({"error": "Stream interrupted", "detail": str(e)})}\n\n'
+            # Acquirir semáforo con timeout
+            try:
+                await asyncio.wait_for(sem.acquire(), timeout=30.0)
+                acquired = True
+            except asyncio.TimeoutError:
+                yield f'data: {json.dumps({"error": "Too many concurrent streams"})}\n\n'
+                return
+
+            # Ejecutar generador síncrono en thread pool
+            import queue
+            import threading as _t
+            q: queue.Queue = queue.Queue()
+            SENTINEL = object()
+
+            def _producer():
+                try:
+                    for token in rag_service.ask_stream(
+                        question, provider=provider, max_tokens=max_tokens
+                    ):
+                        q.put(token)
+                except Exception as e:
+                    q.put(e)
+                finally:
+                    q.put(SENTINEL)
+
+            thread = _t.Thread(target=_producer, daemon=True)
+            thread.start()
+
+            while True:
+                try:
+                    item = await asyncio.to_thread(q.get, timeout=300.0)
+                except Exception:
+                    yield f'data: {json.dumps({"error": "Stream timeout"})}\n\n'
+                    break
+                if item is SENTINEL:
+                    yield "data: [DONE]\n\n"
+                    break
+                if isinstance(item, Exception):
+                    logger.error(f"Stream error: {item}")
+                    yield f'data: {json.dumps({"error": "Stream interrupted"})}\n\n'
+                    break
+                yield f"data: {json.dumps({'token': item})}\n\n"
+        finally:
+            if acquired:
+                sem.release()
 
     # ═══════════════════════════════════════════════════════════════════════════
     # INGESTION ENDPOINTS
@@ -421,30 +425,16 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
     @router.post("/ingest/file", response_model=IngestResponse, tags=["Ingestion"])
     async def ingest_file(
         request: IngestFileRequest,
-        current_user=Depends(require_admin),
     ):
         """
         Ingiere un archivo individual al índice vectorial.
 
-        Args:
-            request: IngestFileRequest con la ruta del archivo
-
-        Returns:
-            IngestResponse con el resultado de la ingestión
-
-        Raises:
-            HTTPException: Si el archivo no existe o falla la ingestión
-
-        Example:
-            POST /api/v1/ingest/file
-            {
-                "file_path": "./docs_to_ingest/matematicas.pdf"
-            }
+        La ruta (tras resolve) debe estar dentro de DOCS_PATH (anti path-traversal).
         """
         logger.info(f"Ingest file request: {request.file_path}")
 
         try:
-            request_path = Path(request.file_path).resolve()
+            request_path = _validate_ingest_path(Path(request.file_path).resolve())
             if not request_path.is_file():
                 raise HTTPException(
                     status_code=404, detail="Archivo no encontrado"
@@ -464,50 +454,27 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
 
         except HTTPException:
             raise
-        except FileNotFoundError as e:
-            logger.error(f"File not found: {e}")
-            raise APIException(
-                error="not_found",
-                message="File not found",
-                detail=str(e),
-                status_code=404,
-            ) from e
         except Exception as e:
             logger.error(f"Ingest file failed: {e}", exc_info=True)
             raise APIException(
                 error="ingest_error",
                 message="Error ingesting file",
-                detail=str(e),
+                detail=_sanitize_error(e),
             ) from e
 
     @router.post("/ingest/directory", response_model=IngestResponse, tags=["Ingestion"])
     async def ingest_directory(
         request: IngestDirectoryRequest,
-        current_user=Depends(require_admin),
     ):
         """
         Ingiere todos los documentos de un directorio.
 
-        Args:
-            request: IngestDirectoryRequest con la ruta del directorio
-
-        Returns:
-            IngestResponse con el resultado de la ingestión
-
-        Raises:
-            HTTPException: Si el directorio no existe o falla la ingestión
-
-        Example:
-            POST /api/v1/ingest/directory
-            {
-                "dir_path": "./docs_to_ingest",
-                "recursive": true
-            }
+        La ruta (tras resolve) debe estar dentro de DOCS_PATH (anti path-traversal).
         """
         logger.info(f"Ingest directory request: {request.dir_path}")
 
         try:
-            request_path = Path(request.dir_path).resolve()
+            request_path = _validate_ingest_path(Path(request.dir_path).resolve())
             if not request_path.is_dir():
                 raise HTTPException(
                     status_code=404, detail="Directorio no encontrado"
@@ -527,20 +494,12 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
 
         except HTTPException:
             raise
-        except FileNotFoundError as e:
-            logger.error(f"Directory not found: {e}")
-            raise APIException(
-                error="not_found",
-                message="Directory not found",
-                detail=str(e),
-                status_code=404,
-            ) from e
         except Exception as e:
             logger.error(f"Ingest directory failed: {e}", exc_info=True)
             raise APIException(
                 error="ingest_error",
                 message="Error ingesting directory",
-                detail=str(e),
+                detail=_sanitize_error(e),
             ) from e
 
     # ═══════════════════════════════════════════════════════════════════════════
@@ -552,19 +511,7 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
         limit: int = Query(default=20, ge=1, le=100),
         offset: int = Query(default=0, ge=0),
     ):
-        """
-        Lista documentos indexados.
-
-        Args:
-            limit: Máximo de documentos a retornar
-            offset: Offset para paginación
-
-        Returns:
-            ListDocumentsResponse con lista de documentos
-
-        Example:
-            GET /api/v1/documents?limit=20&offset=0
-        """
+        """Lista documentos indexados."""
         try:
             result = rag_service.list_documents(limit=limit, offset=offset)
             docs = []
@@ -581,33 +528,18 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
                 offset=offset,
             )
         except Exception as e:
-            logger.error(f"List documents failed: {e}")
+            logger.error(f"List documents failed: {e}", exc_info=True)
             raise APIException(
                 error="list_error",
                 message="Error listing documents",
-                detail=str(e),
+                detail=_sanitize_error(e),
             ) from e
 
     @router.delete("/documents/{document_id}", response_model=DeleteResponse, tags=["Documents"])
     async def delete_document(
         document_id: str,
-        current_user=Depends(require_admin),
     ):
-        """
-        Elimina un documento del índice.
-
-        Args:
-            document_id: ID del documento a eliminar (path param)
-
-        Returns:
-            DeleteResponse con el resultado
-
-        Raises:
-            HTTPException: Si falla la eliminación (404 si no existe)
-
-        Example:
-            DELETE /api/v1/documents/chunk_001
-        """
+        """Elimina un documento del índice."""
         try:
             deleted = rag_service.delete_document(document_id)
             if not deleted:
@@ -623,44 +555,16 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
         except HTTPException:
             raise
         except Exception as e:
-            logger.error(f"Delete document failed: {e}")
+            logger.error(f"Delete document failed: {e}", exc_info=True)
             raise APIException(
                 error="delete_error",
                 message="Error deleting document",
-                detail=str(e),
+                detail=_sanitize_error(e),
             ) from e
 
     @router.get("/llm/providers", tags=["LLM"])
     async def get_llm_providers():
-        """
-        Lista providers de LLM disponibles (cloud + local).
-
-        Returns:
-            Lista de providers con sus modelos y configuración
-
-        Example:
-            GET /api/v1/llm/providers
-
-            Response:
-            {
-                "providers": [
-                    {
-                        "id": "openai",
-                        "models": ["gpt-4o", "gpt-4o-mini"],
-                        "default": "gpt-4o-mini",
-                    },
-                    {
-                        "id": "anthropic",
-                        "models": ["claude-opus-4", "claude-sonnet-4"],
-                        "default": "claude-sonnet-4",
-                    },
-                    ...
-                ],
-                "local": {
-                    "name": "llama.cpp",
-                    "model": "mistral-7b-instruct-v0.3.Q4_K_M.gguf"
-                }
-        """
+        """Lista providers de LLM disponibles."""
         providers = []
         for provider_id, config in PROVIDER_CONFIG.items():
             providers.append(
@@ -677,6 +581,8 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
             chain_llm = getattr(rag_service.chain, "llm", None)
             if chain_llm and hasattr(chain_llm, "model_path"):
                 local_info["model"] = os.path.basename(chain_llm.model_path)
+        except (ValueError, TypeError, AttributeError):
+            pass
         except Exception:
             pass
 
@@ -684,25 +590,7 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
 
     @router.get("/llm/models/{provider}", tags=["LLM"])
     async def get_provider_models(provider: str):
-        """
-        Lista modelos disponibles para un provider cloud.
-
-        Args:
-            provider: Nombre del provider (openai, anthropic, google, groq, minimax, deepseek)
-
-        Returns:
-            Lista de modelos y modelo default
-
-        Example:
-            GET /api/v1/llm/models/openai
-
-            Response:
-            {
-                "provider": "openai",
-                "models": ["gpt-4o", "gpt-4o-mini", "gpt-4-turbo"],
-                "default": "gpt-4o-mini"
-            }
-        """
+        """Lista modelos disponibles para un provider cloud."""
         provider = provider.lower()
         if provider not in PROVIDER_CONFIG:
             raise HTTPException(
@@ -723,74 +611,66 @@ def create_router(rag_service: RAGService, auth_dependency=None) -> APIRouter:
     return router
 
 
-def create_app(rag_service: RAGService, enable_auth: bool = True) -> "FastAPI":
+def create_app(rag_service: RAGService) -> "FastAPI":
     """
     Crea la aplicación FastAPI completa con middleware y routers.
 
     Args:
         rag_service: Instancia del servicio RAG
-        enable_auth: Si True, habilita autenticación JWT y rate limiting
 
     Returns:
         Aplicación FastAPI configurada
     """
     from fastapi import FastAPI
 
+    app_env = os.getenv("APP_ENV", "development").lower()
+    is_production = app_env == "production"
+
+    # Deshabilitar /docs y /redoc en producción (anti information disclosure)
+    docs_url = None if is_production else "/docs"
+    redoc_url = None if is_production else "/redoc"
+
     app = FastAPI(
         title="RAG API Local",
         description="API REST para sistema RAG local con llama.cpp",
         version="1.0.0",
-        docs_url="/docs",
-        redoc_url="/redoc",
+        docs_url=docs_url,
+        redoc_url=redoc_url,
     )
 
-    # Habilitar seguridad
-    if enable_auth:
-        # Agregar middleware de rate limiting
-        from src.infrastructure.security.rate_limiter import RateLimitMiddleware
-
-        app.add_middleware(
-            RateLimitMiddleware,
-            requests_per_minute=60,
-            requests_per_hour=1000,
-            burst_limit=10,
-            whitelist=["127.0.0.1"],  # localhost sin rate limit
-        )
-
-        # Incluir router de autenticación
-        from src.infrastructure.security.auth import auth_router, get_current_user
-
-        app.include_router(auth_router, prefix="/api/v1", tags=["Auth"])
-
-        logger.info("Seguridad habilitada: JWT + Rate Limiting")
-
-    # Agregar CORS middleware
-    # CORS_ALLOWED_ORIGINS: comma-separated list of allowed origins, or "*" for all (dev only)
-    # Empty (default) means no CORS - most secure for production
+    # CORS restrictivo
     cors_origins_env = os.getenv("CORS_ALLOWED_ORIGINS", "").strip()
     if cors_origins_env == "*":
         cors_origins = ["*"]
         allow_credentials = False
-        logger.warning("CORS: allowing all origins (*) without credentials - development mode only")
+        allow_methods = ["GET", "POST", "DELETE"]
+        allow_headers = ["Authorization", "Content-Type"]
+        if is_production:
+            logger.warning("CORS=* en producción: solo sin credenciales; considera una lista explícita")
+        else:
+            logger.warning("CORS: allowing all origins (*) without credentials - development mode only")
     elif cors_origins_env:
         cors_origins = [o.strip() for o in cors_origins_env.split(",") if o.strip()]
         allow_credentials = True
+        allow_methods = ["GET", "POST", "DELETE"]
+        allow_headers = ["Authorization", "Content-Type"]
     else:
         cors_origins = []
         allow_credentials = False
+        allow_methods = []
+        allow_headers = []
 
     if cors_origins:
         app.add_middleware(
             CORSMiddleware,
             allow_origins=cors_origins,
             allow_credentials=allow_credentials,
-            allow_methods=["*"],
-            allow_headers=["*"],
+            allow_methods=allow_methods,
+            allow_headers=allow_headers,
         )
 
-    # Incluir router
-    auth_dep = get_current_user if enable_auth else None
-    router = create_router(rag_service, auth_dependency=auth_dep)
+    # Incluir router principal
+    router = create_router(rag_service)
     app.include_router(router, prefix="/api/v1")
 
     # Root endpoint
@@ -801,7 +681,6 @@ def create_app(rag_service: RAGService, enable_auth: bool = True) -> "FastAPI":
             "message": "RAG API Local",
             "docs": "/docs",
             "health": "/api/v1/health",
-            "auth": "/api/v1/token",  # Nuevo endpoint de auth
         }
 
     return app

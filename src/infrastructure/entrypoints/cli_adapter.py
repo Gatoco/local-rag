@@ -3,13 +3,13 @@
 
 import sys
 
-from src.application.ports.rag_port import RAGPort
+
 
 
 class CLIAdapter:
     """Adaptador CLI mejorado con feedback visual."""
 
-    def __init__(self, rag_service: RAGPort):
+    def __init__(self, rag_service):
         """Inicializa el adaptador CLI inyectando el servicio RAG."""
         self.rag_service = rag_service
 

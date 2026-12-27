@@ -1,7 +1,3 @@
-"""
-Caché semántico para sistema RAG.
-"""
+"""Caché para sistema RAG (actualmente deshabilitado)."""
 
-from src.infrastructure.cache.semantic_cache import SemanticCache
-
-__all__ = ["SemanticCache"]
+__all__: list[str] = []

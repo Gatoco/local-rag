@@ -115,3 +115,7 @@ scripts/
 Thumbs.db
 .DS_Storebackups/
 memory/
+output.txt
+backups/
+.trash/
+.mypy_cache/

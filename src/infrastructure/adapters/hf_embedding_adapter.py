@@ -2,10 +2,7 @@ from typing import Any, cast
 
 from langchain_huggingface import HuggingFaceEmbeddings
 
-from src.domain.ports.embedding_port import EmbeddingPort
-
-
-class HFEmbeddingAdapter(EmbeddingPort):
+class HFEmbeddingAdapter:
     def __init__(self, model_name: str = "BAAI/bge-large-en-v1.5"):
         """
         Inicializa el adaptador de Hugging Face usando la librería moderna.

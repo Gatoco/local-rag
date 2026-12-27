@@ -16,10 +16,7 @@ from langchain_community.document_loaders import (
 )
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from src.domain.ports.document_loader_port import DocumentLoaderPort
-
-
-class LangChainLoaderAdapter(DocumentLoaderPort):
+class LangChainLoaderAdapter:
     def __init__(
         self,
         chunk_size: int = 1000,
@@ -83,44 +80,10 @@ class LangChainLoaderAdapter(DocumentLoaderPort):
         return cast(list[Any], self.text_splitter.split_documents(docs))
 
     def _load_json_as_documents(self, file_path: str) -> list[Any]:
-        """
-        Carga un archivo JSON y lo convierte a documentos LangChain.
-        Maneja tanto listas de objetos como estructuras anidadas.
-        """
         with open(file_path, encoding="utf-8") as f:
             data = json.load(f)
-
-        documents = []
-
-        # Si es una lista de objetos
-        if isinstance(data, list):
-            for i, item in enumerate(data):
-                if isinstance(item, dict):
-                    # Convertir dict a texto legible
-                    text = self._dict_to_text(item)
-                    documents.append(
-                        Document(page_content=text, metadata={"source": file_path, "index": i})
-                    )
-        # Si es un dict con una lista
-        elif isinstance(data, dict):
-            for key, value in data.items():
-                if isinstance(value, list):
-                    for i, item in enumerate(value):
-                        if isinstance(item, dict):
-                            text = self._dict_to_text(item)
-                            documents.append(
-                                Document(
-                                    page_content=text,
-                                    metadata={"source": file_path, "category": key, "index": i},
-                                )
-                            )
-                else:
-                    # Dict simple
-                    text = self._dict_to_text({key: value})
-                    documents.append(Document(page_content=text, metadata={"source": file_path}))
-
-        # Dividir en chunks
-        return cast(list[Any], self.text_splitter.split_documents(documents))
+        text = json.dumps(data, indent=2, ensure_ascii=False)
+        return cast(list[Any], self.text_splitter.split_documents([Document(page_content=text, metadata={"source": file_path})]))
 
     def _load_pdf_with_ocr(self, file_path: str) -> list[Any]:
         """
@@ -203,58 +166,6 @@ class LangChainLoaderAdapter(DocumentLoaderPort):
         loader = PyPDFLoader(file_path)
         docs = loader.load()
         return cast(list[Any], self.text_splitter.split_documents(docs))
-
-    def _load_python_file(self, file_path: str) -> list[Any]:
-        """
-        Carga un archivo Python extrayendo: docstrings, funciones, clases, comments.
-        Preserva estructura del código para mejor retrieval.
-        """
-        with open(file_path, encoding="utf-8") as f:
-            content = f.read()
-
-        chunks = []
-        current_module = []
-
-        lines = content.split("\n")
-        for line in lines:
-            if line.strip().startswith("#") and not line.strip().startswith("#!"):
-                current_module.append(line)
-            elif line.strip().startswith('"""') or line.strip().startswith("'''"):
-                current_module.append(line)
-            elif "def " in line or "class " in line or "import " in line or "from " in line:
-                if current_module:
-                    chunk_text = "\n".join(current_module)
-                    if chunk_text.strip():
-                        chunks.append(
-                            Document(
-                                page_content=chunk_text,
-                                metadata={"source": file_path, "type": "python_comment"},
-                            )
-                        )
-                    current_module = []
-                current_module.append(line)
-            else:
-                if current_module or line.strip():
-                    current_module.append(line)
-
-        if current_module:
-            chunk_text = "\n".join(current_module)
-            if chunk_text.strip():
-                chunks.append(
-                    Document(
-                        page_content=chunk_text,
-                        metadata={"source": file_path, "type": "python_code"},
-                    )
-                )
-
-        if not chunks:
-            chunks = [
-                Document(
-                    page_content=content, metadata={"source": file_path, "type": "python_raw"}
-                )
-            ]
-
-        return cast(list[Any], self.text_splitter.split_documents(chunks))
 
     def _load_csv_as_text(self, file_path: str) -> list[Any]:
         """Load CSV as text documents, one row per document."""

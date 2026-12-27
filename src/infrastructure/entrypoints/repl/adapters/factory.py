@@ -4,10 +4,7 @@ Adapter factory for local and cloud LLM adapters.
 Provides unified interface to get the appropriate adapter based on mode.
 """
 
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from src.domain.ports.llm_port import LLMPort
 
 
 def get_llm_adapter(
@@ -15,7 +12,7 @@ def get_llm_adapter(
     provider: str = "minimax",
     model: str | None = None,
     api_key: str | None = None,
-) -> "LLMPort":
+):
     """
     Factory function to get the appropriate LLM adapter.
 
@@ -37,7 +34,7 @@ def get_llm_adapter(
     return _get_cloud_adapter(provider, model, api_key)
 
 
-def _get_local_adapter() -> "LLMPort":
+def _get_local_adapter():
     """Get local adapter - tries LM Studio first, then llama.cpp."""
     import os
     from pathlib import Path
@@ -92,7 +89,7 @@ def _get_cloud_adapter(
     provider: str,
     model: str | None = None,
     api_key: str | None = None,
-) -> "LLMPort":
+):
     """Get cloud LLM adapter."""
     from pathlib import Path
 

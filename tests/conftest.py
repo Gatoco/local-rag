@@ -3,9 +3,11 @@ import os
 os.environ.setdefault("MINIMAX_API_KEY", "sk-test-minimax-key")
 os.environ.setdefault("OPENAI_API_KEY", "sk-test-openai-key")
 os.environ.setdefault("ANTHROPIC_API_KEY", "sk-test-anthropic-key")
-os.environ.setdefault("JWT_SECRET_KEY", "test-secret-key-for-ci-only")
-os.environ.setdefault("ADMIN_PASSWORD", "test-admin-password")
-os.environ.setdefault("USER_PASSWORD", "test-user-password")
+
+# Debe ir DESPUÉS de cualquier import que dispare load_config() (que carga .env).
+from src.infrastructure.config import load_config  # noqa: E402
+
+load_config()
 
 import pytest  # noqa: E402
 

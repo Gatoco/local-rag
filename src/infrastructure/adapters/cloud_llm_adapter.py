@@ -13,7 +13,7 @@ from typing import Any, TypedDict
 
 import httpx
 
-from src.domain.ports.llm_port import LLMPort
+
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +99,7 @@ MAX_RETRIES = 3
 INITIAL_BACKOFF = 1.0
 
 
-class CloudLLMAdapter(LLMPort):
+class CloudLLMAdapter:
     """
     Adapter universal para proveedores de LLM en la nube.
 
@@ -107,7 +107,7 @@ class CloudLLMAdapter(LLMPort):
         adapter = CloudLLMAdapter(provider="openai", model="gpt-4o-mini")
         response = adapter.generate_response("Hello world")
 
-        # Con API key personalizada
+        # Con API key personalizada (uso interno del server, no expuesto vía API REST)
         adapter = CloudLLMAdapter(provider="openai", api_key="sk-...", model="gpt-4o")
         response = adapter.generate_response("Hello world")
     """
@@ -126,7 +126,8 @@ class CloudLLMAdapter(LLMPort):
         Args:
             provider: Nombre del proveedor (openai, anthropic, google, groq, minimax, deepseek)
             model: Modelo específico (None = usa default del proveedor)
-            api_key: API key personalizada (None = usa variable de entorno)
+            api_key: API key personalizada (None = usa variable de entorno).
+                     Solo uso interno del server — no exponer vía API REST.
             timeout: Timeout en segundos para requests
         """
         self.provider = provider.lower()
@@ -149,6 +150,19 @@ class CloudLLMAdapter(LLMPort):
         self.timeout = timeout
         self.max_retries = max_retries
         self._client = httpx.Client(timeout=timeout)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def generate_response(self, prompt: str, max_tokens: int | None = None) -> str:
         """Genera respuesta sincronica."""
@@ -203,11 +217,17 @@ class CloudLLMAdapter(LLMPort):
                     logger.warning(f"HTTP {e.response.status_code}, retrying in {wait_time}s")
                     time.sleep(wait_time)
                     continue
-                error_msg = (
-                    f"Error HTTP {e.response.status_code} de {self.provider}: "
-                    f"{e.response.text[:200]}"
+                # Log full upstream error server-side; do NOT include e.response.text
+                # in the exception message (it may leak provider key-validation oracles).
+                logger.error(
+                    "Upstream %s returned HTTP %s: %s",
+                    self.provider,
+                    e.response.status_code,
+                    e.response.text[:200],
                 )
-                raise CloudLLMConnectionError(error_msg) from e
+                raise CloudLLMConnectionError(
+                    f"Error HTTP {e.response.status_code} de {self.provider}"
+                ) from e
             except Exception as e:
                 last_error = e
                 if attempt < self.max_retries:

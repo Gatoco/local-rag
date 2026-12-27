@@ -136,10 +136,12 @@ class TestChromaDBAdapter:
 
     @pytest.fixture
     def mock_chroma(self):
-        """Mock para Chroma de langchain"""
-        with patch('src.infrastructure.adapters.chromadb_adapter.Chroma') as mock:
-            mock_instance = Mock()
-            mock.return_value = mock_instance
+        """Mock para chromadb.PersistentClient"""
+        with patch('chromadb.PersistentClient') as mock:
+            mock_client = Mock()
+            mock_collection = Mock()
+            mock_client.get_or_create_collection.return_value = mock_collection
+            mock.return_value = mock_client
             yield mock
 
     def test_adapter_initialization(self, mock_embedding_port, mock_chroma):
@@ -164,12 +166,12 @@ class TestChromaDBAdapter:
         )
         
         mock_docs = [Mock(), Mock()]
+        for d in mock_docs:
+            d.page_content = "text"
+            d.metadata = {}
         adapter.add_documents(mock_docs)
         
-        adapter._vector_store.add_documents.assert_called_once_with(
-            documents=mock_docs,
-            ids=None
-        )
+        adapter._collection.add.assert_called_once()
 
     def test_add_documents_with_ids(self, mock_embedding_port, mock_chroma):
         """Test: Agregar documentos con IDs"""
@@ -181,12 +183,15 @@ class TestChromaDBAdapter:
         )
         
         mock_docs = [Mock()]
+        mock_docs[0].page_content = "text"
+        mock_docs[0].metadata = {}
         mock_ids = ["doc_001"]
         adapter.add_documents(mock_docs, ids=mock_ids)
         
-        adapter._vector_store.add_documents.assert_called_once_with(
-            documents=mock_docs,
-            ids=mock_ids
+        adapter._collection.add.assert_called_once_with(
+            documents=["text"],
+            metadatas=[{}],
+            ids=mock_ids,
         )
 
     def test_search_similar(self, mock_embedding_port, mock_chroma):
@@ -198,13 +203,21 @@ class TestChromaDBAdapter:
             persist_directory="./test_db"
         )
         
-        mock_docs = [Mock(), Mock()]
-        adapter._vector_store.similarity_search.return_value = mock_docs
+        adapter._collection.query.return_value = {
+            "ids": [["id1", "id2"]],
+            "documents": [["text1", "text2"]],
+            "metadatas": [[{}, {}]],
+            "distances": [[0.1, 0.2]],
+        }
         
         result = adapter.search_similar("query", k=2)
         
-        assert result == mock_docs
-        adapter._vector_store.similarity_search.assert_called_once_with("query", k=2)
+        assert len(result) == 2
+        adapter._collection.query.assert_called_once_with(
+            query_texts=["query"],
+            n_results=2,
+            include=["documents", "metadatas", "distances"],
+        )
 
     def test_get_retriever(self, mock_embedding_port, mock_chroma):
         """Test: Obtener retriever"""
@@ -215,15 +228,10 @@ class TestChromaDBAdapter:
             persist_directory="./test_db"
         )
         
-        mock_retriever = Mock()
-        adapter._vector_store.as_retriever.return_value = mock_retriever
-        
         result = adapter.get_retriever(search_kwargs={"k": 4})
         
-        assert result == mock_retriever
-        adapter._vector_store.as_retriever.assert_called_once_with(
-            search_kwargs={"k": 4}
-        )
+        assert result is not None
+        assert hasattr(result, "invoke")
 
     def test_get_retriever_default_kwargs(self, mock_embedding_port, mock_chroma):
         """Test: Obtener retriever con kwargs por defecto"""
@@ -234,11 +242,10 @@ class TestChromaDBAdapter:
             persist_directory="./test_db"
         )
         
-        adapter.get_retriever()
+        result = adapter.get_retriever()
         
-        adapter._vector_store.as_retriever.assert_called_once_with(
-            search_kwargs={"k": 4}
-        )
+        assert result is not None
+        assert hasattr(result, "invoke")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -335,7 +342,9 @@ class TestAdaptersIntegration:
         mock_embedding_port.get_embeddings_model.return_value = Mock()
         
         # Mock Chroma
-        with patch('src.infrastructure.adapters.chromadb_adapter.Chroma') as mock_chroma:
+        with patch('chromadb.PersistentClient') as mock_client:
+            mock_collection = Mock()
+            mock_client.return_value.get_or_create_collection.return_value = mock_collection
             from src.infrastructure.adapters.chromadb_adapter import ChromaDBAdapter
             
             adapter = ChromaDBAdapter(
@@ -344,5 +353,5 @@ class TestAdaptersIntegration:
             )
             
             # Verificar que se usó el embedding model
-            assert mock_chroma.called
+            assert mock_client.called
             assert adapter.embedding_model is not None

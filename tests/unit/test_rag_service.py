@@ -21,7 +21,7 @@ from src.application.services.rag_service import (
     RAGServiceIngestionError,
     RAGServiceQueryError,
 )
-from src.application.ports.rag_chain_port import RAGChainPort
+
 from src.domain.models import Document, Query, Answer
 
 
@@ -32,7 +32,7 @@ from src.domain.models import Document, Query, Answer
 @pytest.fixture
 def mock_chain():
     """Mock de RAGChainPort para tests."""
-    chain = Mock(spec=RAGChainPort)
+    chain = Mock()
     chain.invoke.return_value = {
         "answer": "Esta es una respuesta de prueba generada por el LLM.",
         "context": [
@@ -351,7 +351,7 @@ class TestRAGServiceAuxiliary:
 
     def test_get_chain_info_with_method(self, mock_doc_store, mock_loader):
         """Test: Obtener información de chain con método"""
-        mock_chain = Mock(spec=RAGChainPort)
+        mock_chain = Mock()
         mock_chain.get_chain_info = Mock(return_value={
             "type": "langchain",
             "top_k": 4,
@@ -371,8 +371,7 @@ class TestRAGServiceAuxiliary:
 
     def test_get_chain_info_without_method(self, mock_doc_store, mock_loader):
         """Test: Obtener información de chain sin método"""
-        mock_chain = Mock(spec=RAGChainPort)
-        # No tiene get_chain_info
+        mock_chain = Mock(spec=["update_retriever_config"])
         
         service = RAGService(
             chain=mock_chain,

@@ -7,9 +7,7 @@ desacoplando RAGService de las implementaciones concretas.
 
 import logging
 
-from src.application.ports.rag_chain_port import RAGChainPort
-from src.domain.ports.document_store_port import DocumentStorePort
-from src.domain.ports.llm_port import LLMPort
+
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +26,7 @@ class LLMAdapterFactory:
         provider: str,
         model: str | None = None,
         api_key: str | None = None,
-    ) -> LLMPort:
+    ):
         """
         Crea un adapter de LLM cloud segun el provider.
 
@@ -61,11 +59,11 @@ class LLMAdapterFactory:
 
     @staticmethod
     def create_rag_chain(
-        llm_adapter: LLMPort,
-        doc_store: DocumentStorePort,
+        llm_adapter,
+        doc_store,
         prompt_template: str | None = None,
         top_k: int = 4,
-    ) -> RAGChainPort:
+    ):
         """
         Crea un chain RAG usando LangChain.
 
